@@ -8,12 +8,14 @@ import {
 } from '../config/credentials.js'
 import { fileExists, getProfilePaths, removeSessionFiles, secureSessionFiles } from '../config/paths.js'
 import { createTelegramClient, destroyClientSafely } from './client.js'
+import type { TelegramRateLimiter } from './rate-limit.js'
 
 export interface AuthSession {
   client: TelegramClient
   self: User
   credentials: TelegramCredentials
   profile: string
+  rateLimiter?: TelegramRateLimiter
 }
 
 export interface LoginOptions {
@@ -22,6 +24,7 @@ export interface LoginOptions {
   apiId?: number
   apiHash?: string
   reconfigureCredentials?: boolean
+  rateLimiter?: TelegramRateLimiter
 }
 
 function renderQrCode(url: string, expires: Date): void {
@@ -49,6 +52,7 @@ export async function loginInteractive(opts: LoginOptions = {}): Promise<AuthSes
     credentials,
     profile: paths.profile,
     enableUpdates: Boolean(opts.qr),
+    rateLimiter: opts.rateLimiter,
   })
 
   try {
@@ -106,7 +110,13 @@ export async function loginInteractive(opts: LoginOptions = {}): Promise<AuthSes
     }
 
     await secureSessionFiles(paths.sessionFile)
-    return { client, self, credentials, profile: paths.profile }
+    return {
+      client,
+      self,
+      credentials,
+      profile: paths.profile,
+      ...(opts.rateLimiter ? { rateLimiter: opts.rateLimiter } : {}),
+    }
   } catch (err) {
     await destroyClientSafely(client)
     throw err
@@ -117,6 +127,7 @@ export async function connectExistingSession(opts: {
   profile?: string
   apiId?: number
   apiHash?: string
+  rateLimiter?: TelegramRateLimiter
 }): Promise<AuthSession | null> {
   const paths = getProfilePaths(opts.profile)
   const credentials = await loadCredentials({
@@ -135,12 +146,19 @@ export async function connectExistingSession(opts: {
     credentials,
     profile: paths.profile,
     enableUpdates: false,
+    rateLimiter: opts.rateLimiter,
   })
 
   try {
     await client.connect()
     const self = await client.getMe()
-    return { client, self, credentials, profile: paths.profile }
+    return {
+      client,
+      self,
+      credentials,
+      profile: paths.profile,
+      ...(opts.rateLimiter ? { rateLimiter: opts.rateLimiter } : {}),
+    }
   } catch (err) {
     await destroyClientSafely(client)
     if (isUnauthorizedSessionError(err)) {
@@ -175,11 +193,13 @@ export async function ensureAuthenticated(opts: {
   apiHash?: string
   allowInteractiveLogin?: boolean
   qr?: boolean
+  rateLimiter?: TelegramRateLimiter
 }): Promise<AuthSession> {
   const existing = await connectExistingSession({
     profile: opts.profile,
     apiId: opts.apiId,
     apiHash: opts.apiHash,
+    rateLimiter: opts.rateLimiter,
   })
   if (existing) {
     return existing
@@ -197,6 +217,7 @@ export async function ensureAuthenticated(opts: {
     apiId: opts.apiId,
     apiHash: opts.apiHash,
     qr: opts.qr,
+    rateLimiter: opts.rateLimiter,
   })
 }
 
@@ -206,6 +227,7 @@ export async function logoutSession(opts: {
   apiHash?: string
   deleteCredentials?: boolean
   interactive?: boolean
+  rateLimiter?: TelegramRateLimiter
 }): Promise<{ loggedOutRemotely: boolean; profile: string }> {
   const paths = getProfilePaths(opts.profile)
   let loggedOutRemotely = false
@@ -216,6 +238,7 @@ export async function logoutSession(opts: {
       profile: paths.profile,
       apiId: opts.apiId,
       apiHash: opts.apiHash,
+      rateLimiter: opts.rateLimiter,
     })
   } catch {
     // Allow local logout cleanup even when offline or server unreachable

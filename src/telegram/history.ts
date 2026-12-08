@@ -5,7 +5,25 @@ import {
   tl,
   type TelegramClient,
 } from '@mtcute/node'
+import { getClientRateLimiter } from './client.js'
 import { withFloodWaitRetry } from './errors.js'
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  if (err instanceof DOMException && err.name === 'AbortError') return true
+  if (err instanceof Error) {
+    return err.name === 'AbortError' || err.message === 'Aborted'
+  }
+  if (
+    err &&
+    typeof err === 'object' &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  ) {
+    return true
+  }
+  return false
+}
 
 interface HistoryOffset {
   id: number
@@ -69,6 +87,7 @@ export async function* iterChatHistorySafe(
   const maxId = opts.maxId ?? 0
   const fromDateMs = opts.fromDate ? opts.fromDate.getTime() : null
   const toDateMs = opts.toDate ? opts.toDate.getTime() : null
+  const rateLimiter = getClientRateLimiter(client)
 
   let offset: HistoryOffset | undefined =
     maxId > 0 ? { id: maxId, date: 0 } : undefined
@@ -93,10 +112,13 @@ export async function* iterChatHistorySafe(
         {
           onFloodWait: opts.onFloodWait,
           abortSignal: opts.abortSignal,
+          rateLimiter,
+          middlewareHandledFloodWait: Boolean(rateLimiter),
+          bucket: 'history',
         },
       )
     } catch (err) {
-      if (opts.abortSignal?.aborted) {
+      if (isAbortError(err, opts.abortSignal)) {
         return
       }
       throw err
@@ -214,7 +236,7 @@ export async function* iterGroupWithMigratedHistory(
       }
     }
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       return
     }
     opts.onMigratedError?.(err)
@@ -244,14 +266,18 @@ export async function* iterChannelPostCommentsSafe(
     return
   }
 
+  const rateLimiter = getClientRateLimiter(client)
   let inputPeer: tl.TypeInputPeer
   try {
     inputPeer = await withFloodWaitRetry(() => client.resolvePeer(channelId), {
       onFloodWait: opts.onFloodWait,
       abortSignal: opts.abortSignal,
+      rateLimiter,
+      middlewareHandledFloodWait: Boolean(rateLimiter),
+      bucket: 'metadata',
     })
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       return
     }
     opts.onWarning?.(
@@ -292,10 +318,13 @@ export async function* iterChannelPostCommentsSafe(
         {
           onFloodWait: opts.onFloodWait,
           abortSignal: opts.abortSignal,
+          rateLimiter,
+          middlewareHandledFloodWait: Boolean(rateLimiter),
+          bucket: 'comments',
         },
       )
     } catch (err) {
-      if (opts.abortSignal?.aborted) {
+      if (isAbortError(err, opts.abortSignal)) {
         return
       }
       opts.onWarning?.(

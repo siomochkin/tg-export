@@ -32,7 +32,7 @@ A full-featured CLI tool to connect your personal Telegram account (via MTProto)
   - `export.md` — Clean, human-readable Markdown transcript with embedded relative media links, inline channel comments, and button rows
   - `export.html` — Self-contained, 100% offline Telegram-style HTML viewer with dark/light theme, live search (including inline comments), sender/topic/source-chat filters, "My messages only" toggle, channel post cards with collapsible comment threads, inline audio/video players, and photo lightbox
 - **Resumable & incremental exports**: Checkpoints every batch to `state.json`. Press `Ctrl+C` safely at any time and re-run later to resume where you left off, or re-run after completion to fetch only new messages. Failed media items are tracked and can be retried with `--retry-failed`.
-- **Rate-limit resilience & Takeout support**: Automatic `FLOOD_WAIT` backoff with live countdowns and optional Telegram Takeout session (`--takeout`, covering users, groups, and channels) for reduced rate limiting on large backups.
+- **Proactive & adaptive rate limiting + Takeout support**: Built-in sliding-window MTProto pacing (`safe` preset by default) prevents `FLOOD_WAIT` errors before they happen, automatically switches to higher Telegram Takeout quotas under `--takeout`, auto-tunes via adaptive AIMD if Telegram ever pushes back, and supports full per-bucket customization via CLI flags, env vars, or `tg-export rate-limits`.
 - **Multi-profile support**: Isolate multiple Telegram accounts cleanly via `--profile <name>`.
 
 ## Prerequisites
@@ -164,6 +164,7 @@ Options:
 - `--type <list>` — Filter by chat type or alias (default: `all`; see [Chat Type Filters](#chat-type-filters---type))
 - `--no-archived` — Exclude archived chats
 - `--json` — Print raw JSON array of discovered chats
+- Plus all [rate-limit flags](#cli-flags-and-environment-variables) (`--rate-preset`, `--metadata-rate`, etc.)
 
 ### `tg-export export` (default command)
 
@@ -224,6 +225,17 @@ Options:
 | `--concurrency <n>` | `3` | Concurrent media downloads per chat (`1`–`32`) |
 | `--retry-failed` | `false` | Retry failed media records stored in `state.json` |
 | `--full` | `false` | Ignore prior checkpoint and re-export from scratch |
+| `--rate-preset <preset>` | `safe` | Rate-limit preset: `safe`, `balanced`, `fast`, or `unlimited` (see [Rate Limiting & Custom Limits](#rate-limiting--custom-limits)) |
+| `--history-rate <rate>` | preset | Custom history request rate (e.g. `12/30s`, `0.5`, `30/min`, `unlimited`) |
+| `--comments-rate <rate>` | preset | Custom channel comments request rate (e.g. `12/30s`) |
+| `--members-rate <rate>` | preset | Custom member list request rate (e.g. `8/30s`) |
+| `--media-rate <rate>` | preset | Custom media download request rate (e.g. `8/s`, `16/s`) |
+| `--resolve-rate <rate>` | preset | Custom username/phone resolve rate (e.g. `10/30s`) |
+| `--metadata-rate <rate>` | preset | Custom metadata request rate (e.g. `2/s`) |
+| `--min-delay <ms>` | auto | Minimum delay in ms between history/comment requests (e.g. `1500`) |
+| `--flood-wait-buffer <seconds>` | `2` | Extra safety seconds added to Telegram `FLOOD_WAIT` |
+| `--max-flood-wait <seconds>` | `300` | Maximum single `FLOOD_WAIT` in seconds to auto-sleep |
+| `--no-adaptive-rate-limit` | `false` | Keep exact configured rate instead of auto-slowing after `FLOOD_WAIT` |
 | `-y, --yes` | `false` | Skip interactive option confirmation prompts |
 | `--qr` | `false` | Use QR login if not already authenticated |
 
@@ -256,6 +268,24 @@ You can pass `all`, any comma-separated combination of individual chat kinds, or
 | `separate` | Automatically queue and export each channel's linked discussion group into its own folder under `groups/` |
 | `both` | Attach inline comments directly to channel posts **and** export each linked discussion group separately |
 
+### `tg-export rate-limits`
+
+Inspect, save, or reset persistent rate-limit settings for the active profile (stored in `rate-limits.json`).
+
+```bash
+# Inspect active Normal & Takeout limits and where each value comes from (preset, saved, or env)
+tg-export rate-limits
+tg-export rate-limits --json
+
+# Save custom defaults for the active profile (or a specific --profile)
+tg-export rate-limits --preset balanced
+tg-export rate-limits --history-rate 15/30s --media-rate 16/s --min-delay 1500
+tg-export rate-limits --profile work --no-adaptive --flood-wait-buffer 3
+
+# Reset saved overrides back to defaults
+tg-export rate-limits --reset
+```
+
 ### `tg-export render <exportDir>`
 
 Re-generate JSON, Markdown, or HTML views offline from an already-exported folder (no Telegram connection required).
@@ -272,6 +302,85 @@ Revoke the Telegram session remotely (when reachable) and delete local session f
 ```bash
 tg-export logout
 tg-export logout --delete-credentials
+```
+
+## Rate Limiting & Custom Limits
+
+Telegram enforces strict per-method sliding-window MTProto rate limits (commonly evaluated over 30-second windows for `messages.getHistory`, `messages.getReplies`, `channels.getParticipants`, and `contacts.resolve*`). Sending unthrottled bursts causes repeated `FLOOD_WAIT_X` pauses that slow down large exports.
+
+### Proactive `safe` Pacing & `--takeout` Quotas
+
+- **Zero-`FLOOD_WAIT` default (`safe`)**: Every MTProto request passes through a proactive per-bucket sliding-window rate limiter with smooth inter-request spacing calibrated to Telegram's 30-second windows, preventing bursts from tripping server flood limits in the first place.
+- **Automatic Takeout scaling**: When you pass `--takeout`, Telegram relaxes export quotas under `invokeWithTakeout`. The rate limiter automatically switches each preset bucket from its **Normal** quota to its much higher **Takeout** quota (for example, `history` jumps from `12/30s` to `90/30s` in `safe` mode).
+- **Clean live status line**: If Telegram ever requests a wait, TTY terminals update the single live progress line in place with a live countdown (and auto-pacing status) instead of flooding your terminal with repeated lines.
+
+### Adaptive AIMD Auto-Tuning
+
+By default (`adaptive: true`), if your account still encounters a `FLOOD_WAIT` (for example on a newer account or when running `balanced` / `fast`), the rate limiter uses **Additive Increase / Multiplicative Decrease (AIMD)** with server-calibrated ceilings:
+
+1. **Immediate slow-down**: Cuts the affected bucket's effective rate multiplicatively (and caps it below the observed rate that triggered the wait) so the very next window stays safely under Telegram's threshold.
+2. **Gentle recovery**: After sustained clean requests without flood waits, gradually steps the rate back up toward your configured target.
+
+Pass `--no-adaptive-rate-limit` (or save `--no-adaptive` via `tg-export rate-limits`) to hold your exact configured rates without automatic slow-downs.
+
+### Rate-Limit Presets (Normal vs. Takeout)
+
+| Preset | Mode | `history` | `comments` | `members` | `media` | `resolve` | `metadata` | Recommended For |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`safe`** *(default)* | Normal | `12/30s` | `12/30s` | `8/30s` | `8/s` | `10/30s` | `20/10s` | Default — avoids `FLOOD_WAIT` on standard accounts |
+| **`safe`** *(default)* | `--takeout` | `90/30s` | `75/30s` | `30/30s` | `16/s` | `20/30s` | `40/10s` | Fast, flood-free large exports with Takeout |
+| **`balanced`** | Normal | `18/30s` | `18/30s` | `12/30s` | `12/s` | `15/30s` | `30/10s` | Aged or Telegram Premium accounts |
+| **`balanced`** | `--takeout` | `120/30s` | `90/30s` | `45/30s` | `24/s` | `25/30s` | `50/10s` | High-throughput Takeout backups |
+| **`fast`** | Normal | `30/30s` | `30/30s` | `20/30s` | `20/s` | `25/30s` | `50/10s` | Aggressive pacing (relies on adaptive AIMD) |
+| **`fast`** | `--takeout` | `180/30s` | `150/30s` | `60/30s` | `32/s` | `40/30s` | `80/10s` | Maximum Takeout throughput |
+| **`unlimited`** | Both | `unlimited` | `unlimited` | `unlimited` | `unlimited` | `unlimited` | `unlimited` | Disables proactive pacing (reactive `FLOOD_WAIT` retries still respected) |
+
+### Custom Rate Syntax
+
+Any `--*-rate` flag or `TG_*_RATE` environment variable accepts:
+
+- **Window syntax (`<count>/<duration><unit>`)**: `15/30s`, `20/30sec`, `30/min`, `10/m`, `8/s`, `100/1m`, `5/1000ms`
+- **Requests per second (`<rps>`)**: `0.5` (1 req every 2s), `2` (2 req/s), `8` (8 req/s)
+- **Disable pacing for a bucket**: `unlimited`, `off`, `none`, or `0`
+- **Clear a saved bucket override** *(in `tg-export rate-limits`)*: `default`
+
+### CLI Flags and Environment Variables
+
+Configuration precedence (highest to lowest): **CLI flags** > **Environment variables** > **Saved profile (`rate-limits.json`)** > **Default (`safe` preset)**.
+
+| CLI Flag (`export`, `list`) | Environment Variable | Example | Description |
+| --- | --- | --- | --- |
+| `--rate-preset <preset>` | `TG_RATE_PRESET` | `balanced` | Preset: `safe`, `balanced`, `fast`, `unlimited` |
+| `--history-rate <rate>` | `TG_HISTORY_RATE` | `15/30s` | Message history request rate |
+| `--comments-rate <rate>` | `TG_COMMENTS_RATE` | `12/30s` | Channel comment thread request rate |
+| `--members-rate <rate>` | `TG_MEMBERS_RATE` | `8/30s` | Member directory request rate |
+| `--media-rate <rate>` | `TG_MEDIA_RATE` | `16/s` | Media & avatar download request rate |
+| `--resolve-rate <rate>` | `TG_RESOLVE_RATE` | `10/30s` | Username/phone lookup request rate |
+| `--metadata-rate <rate>` | `TG_METADATA_RATE` | `2/s` | Dialogs, full-chat, and topic request rate |
+| `--min-delay <ms>` | `TG_MIN_DELAY_MS` | `1500` | Minimum delay (ms) between history/comment calls |
+| `--flood-wait-buffer <seconds>` | `TG_FLOOD_WAIT_BUFFER` | `2` | Extra safety buffer added to `FLOOD_WAIT` waits |
+| `--max-flood-wait <seconds>` | `TG_MAX_FLOOD_WAIT` | `300` | Maximum single `FLOOD_WAIT` wait before failing |
+| `--no-adaptive-rate-limit` | `TG_ADAPTIVE_RATE_LIMIT` | `false` | Disable adaptive AIMD auto-pacing |
+
+### Examples
+
+```bash
+# Large chat export with relaxed Takeout limits (recommended for 10k+ messages)
+tg-export export --chats @large_group --takeout
+
+# One-off custom rate limits on a single export
+tg-export export --chats @mygroup --rate-preset balanced --history-rate 15/30s --media-rate 16/s
+
+# Conservative pacing with an explicit 2s minimum delay between history pages
+tg-export export --chats @mygroup --history-rate 0.5 --min-delay 2000
+
+# Save persistent rate limits for the active profile and verify effective Normal/Takeout quotas
+tg-export rate-limits --preset balanced --history-rate 15/30s --media-rate 16/s
+tg-export rate-limits
+
+# Clear a single saved bucket override back to the preset, or reset everything to defaults
+tg-export rate-limits --history-rate default
+tg-export rate-limits --reset
 ```
 
 ## Export Directory Structure
@@ -326,7 +435,7 @@ All media paths stored in `messages.jsonl`, `messages.json`, `export.md`, and `e
 
 ## Security & Privacy Notes
 
-- **Credentials & sessions**: Stored locally under `~/.config/telegram-exporter/profiles/<profile>/` (respecting `XDG_CONFIG_HOME` and overridable via `TG_EXPORT_CONFIG_DIR`) with `0700` directory permissions and `0600` file permissions on `credentials.json` and `session.db`.
+- **Credentials, sessions & rate-limit config**: Stored locally under `~/.config/telegram-exporter/profiles/<profile>/` (respecting `XDG_CONFIG_HOME` and overridable via `TG_EXPORT_CONFIG_DIR`) with `0700` directory permissions and `0600` file permissions on `credentials.json`, `session.db`, and `rate-limits.json`.
 - **Never commit session or export files**: Your `session.db` grants full access to your Telegram account, and exported folders contain private messages and media. Keep both out of version control and shared backups unless encrypted.
 - **Read-only exports**: `tg-export` only reads your chats, messages, comments, and media — it never sends messages, modifies chats, or alters read states.
 - **Official MTProto API**: Connects directly from your machine to Telegram's MTProto servers via `@mtcute/node` with zero third-party proxy servers.

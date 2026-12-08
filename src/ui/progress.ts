@@ -99,6 +99,14 @@ export class CliProgressReporter {
   private loggedCommentsPhase = false
   private lastTtyRenderAt = 0
   private floodWaitTimer: ReturnType<typeof setInterval> | null = null
+  private inFloodWait = false
+  private isTakeoutActive = false
+  private rateLimitInfoLogged = false
+  private floodWaitCount = 0
+  private floodWaitTotalSeconds = 0
+  private lastAdaptedSummary: string | undefined
+  private lastNonTtyFloodWaitAt = 0
+  private lastNonTtyFloodWaitWindowEnd = 0
 
   constructor(opts: CliProgressReporterOptions = {}) {
     this.stream = opts.stream ?? process.stdout
@@ -152,6 +160,7 @@ export class CliProgressReporter {
       }
 
       case 'messages_progress': {
+        const hadActiveWait = this.inFloodWait || this.floodWaitTimer !== null
         this.stopFloodWaitTimer()
         if (this.currentPhase === 'comments' || !this.currentPhase) {
           this.currentPhase = 'messages'
@@ -161,7 +170,7 @@ export class CliProgressReporter {
         this.migratedMessages = event.migratedCount
         this.currentDate = event.currentDate
         if (this.isTTY) {
-          this.renderLiveMetrics(false)
+          this.renderLiveMetrics(hadActiveWait)
         } else if (
           event.fetchedCount > 0 &&
           event.fetchedCount - this.lastNonTtyLoggedMessages >= 250
@@ -173,6 +182,7 @@ export class CliProgressReporter {
       }
 
       case 'media_progress': {
+        const hadActiveWait = this.inFloodWait || this.floodWaitTimer !== null
         this.stopFloodWaitTimer()
         this.media = {
           downloaded: event.downloaded,
@@ -183,31 +193,79 @@ export class CliProgressReporter {
           bytesDownloaded: event.bytesDownloaded,
         }
         if (this.isTTY) {
-          this.renderLiveMetrics(false)
+          this.renderLiveMetrics(hadActiveWait)
+        }
+        break
+      }
+
+      case 'rate_limit_info': {
+        this.isTakeoutActive = event.isTakeout
+        if (!this.rateLimitInfoLogged) {
+          this.stopFloodWaitTimer()
+          this.clearStatusLine()
+          this.rateLimitInfoLogged = true
+          this.writeLine(`Rate limits: ${event.summary}`)
         }
         break
       }
 
       case 'flood_wait': {
         this.stopFloodWaitTimer()
-        this.clearStatusLine()
-        const msg = `  [rate-limit] Telegram asked to wait ${event.seconds}s (${event.reason})`
-        if (this.isTTY && event.seconds > 1) {
-          this.writeLine(msg)
+        if (event.isTakeout !== undefined) {
+          this.isTakeoutActive = event.isTakeout
+        }
+        this.floodWaitCount++
+        this.floodWaitTotalSeconds += event.seconds
+        const trimmedAdapted = event.adaptedRateSummary?.trim()
+        if (trimmedAdapted) {
+          this.lastAdaptedSummary = event.bucket
+            ? `${event.bucket}: ${trimmedAdapted}`
+            : trimmedAdapted
+        }
+
+        const adaptedSuffix = trimmedAdapted ? ` (auto-pacing: ${trimmedAdapted})` : ''
+
+        if (this.isTTY) {
+          this.inFloodWait = true
           let remaining = Math.ceil(event.seconds)
-          this.renderStatusLine(`  Waiting ${remaining}s before resuming...`, true)
-          this.floodWaitTimer = setInterval(() => {
-            remaining--
-            if (remaining <= 0) {
-              this.stopFloodWaitTimer()
-              this.renderStatusLine('  Resuming after rate limit...', true)
-            } else {
-              this.renderStatusLine(`  Waiting ${remaining}s before resuming...`, true)
+          if (remaining <= 0) {
+            this.renderStatusLine(`  ${this.buildMetricsSummary()} | resuming...`, true)
+          } else {
+            const renderWait = (sec: number): void => {
+              this.renderStatusLine(
+                `  ${this.buildMetricsSummary()} | rate-limit wait ${sec}s${adaptedSuffix}`,
+                true,
+              )
             }
-          }, 1000)
-          this.floodWaitTimer.unref?.()
+            renderWait(remaining)
+            this.floodWaitTimer = setInterval(() => {
+              remaining--
+              if (remaining <= 0) {
+                if (this.floodWaitTimer) {
+                  clearInterval(this.floodWaitTimer)
+                  this.floodWaitTimer = null
+                }
+                this.renderStatusLine(`  ${this.buildMetricsSummary()} | resuming...`, true)
+              } else {
+                renderWait(remaining)
+              }
+            }, 1000)
+            this.floodWaitTimer.unref?.()
+          }
         } else {
-          this.writeLine(msg)
+          const now = Date.now()
+          const windowEnd = now + Math.max(0, event.seconds) * 1000
+          const isDuplicate =
+            this.lastNonTtyFloodWaitAt > 0 &&
+            now - this.lastNonTtyFloodWaitAt <= 2_000 &&
+            windowEnd <= this.lastNonTtyFloodWaitWindowEnd + 2_000
+          if (!isDuplicate) {
+            this.lastNonTtyFloodWaitAt = now
+            this.lastNonTtyFloodWaitWindowEnd = windowEnd
+            this.writeLine(
+              `  [rate-limit] Waiting ${event.seconds}s (${event.reason})${adaptedSuffix}`,
+            )
+          }
         }
         break
       }
@@ -239,6 +297,11 @@ export class CliProgressReporter {
         }
         if (s.mediaFailed > 0) {
           parts.push(`${s.mediaFailed.toLocaleString('en-US')} failed`)
+        }
+        if (s.floodWaitsCount && s.floodWaitsCount > 0) {
+          parts.push(
+            `${s.floodWaitsCount.toLocaleString('en-US')} rate-limit wait(s) (${Math.round(s.floodWaitTotalSeconds ?? 0)}s)`,
+          )
         }
         this.writeLine(`  ${status} in ${formatDuration(s.durationMs)} — ${parts.join(', ')}`)
         break
@@ -324,6 +387,15 @@ export class CliProgressReporter {
     const totalBytes = results.reduce((sum, r) => sum + r.stats.bytesDownloaded, 0)
     const totalDurationMs = results.reduce((sum, r) => sum + r.stats.durationMs, 0)
     const anyInterrupted = results.some((r) => r.interrupted)
+    const statsFloodWaits = results.reduce((sum, r) => sum + (r.stats.floodWaitsCount ?? 0), 0)
+    const statsFloodWaitSeconds = results.reduce(
+      (sum, r) => sum + (r.stats.floodWaitTotalSeconds ?? 0),
+      0,
+    )
+    const totalFloodWaits = Math.max(statsFloodWaits, this.floodWaitCount)
+    const totalFloodWaitSeconds = Math.max(statsFloodWaitSeconds, this.floodWaitTotalSeconds)
+    const isTakeoutActive =
+      this.isTakeoutActive || results.some((r) => Boolean(r.manifest.options.useTakeout))
 
     const commentsSummary =
       totalComments > 0 ? ` · ${totalComments.toLocaleString('en-US')} comments` : ''
@@ -335,12 +407,31 @@ export class CliProgressReporter {
         `${formatBytes(totalBytes)} · ${formatDuration(totalDurationMs)}`,
     )
 
+    if (totalFloodWaits > 0) {
+      const adaptedNote = this.lastAdaptedSummary
+        ? ` (auto-paced to ${this.lastAdaptedSummary})`
+        : ''
+      this.writeLine(
+        `Rate limits: ${totalFloodWaits.toLocaleString('en-US')} wait(s), ${Math.round(totalFloodWaitSeconds)}s total${adaptedNote}`,
+      )
+      if (!isTakeoutActive && totalMessages >= 10_000) {
+        this.writeLine(
+          'Tip: For large chats, pass --takeout for relaxed Telegram export limits, or tune --rate-preset / --history-rate.',
+        )
+      }
+    }
+
     if (anyInterrupted) {
       this.writeLine('Tip: Export was interrupted. Re-run the same command to resume from the saved checkpoint.')
     }
     if (totalFailed > 0) {
       this.writeLine('Tip: Some media downloads failed. Re-run with --retry-failed to retry only failed attachments.')
     }
+  }
+
+  clearActiveWait(): void {
+    this.stopFloodWaitTimer()
+    this.clearStatusLine()
   }
 
   dispose(): void {
@@ -357,6 +448,8 @@ export class CliProgressReporter {
     this.lastNonTtyLoggedMessages = 0
     this.loggedMessagesPhase = false
     this.loggedCommentsPhase = false
+    this.lastNonTtyFloodWaitAt = 0
+    this.lastNonTtyFloodWaitWindowEnd = 0
     this.media = {
       downloaded: 0,
       deduplicated: 0,
@@ -441,6 +534,7 @@ export class CliProgressReporter {
       clearInterval(this.floodWaitTimer)
       this.floodWaitTimer = null
     }
+    this.inFloodWait = false
   }
 }
 

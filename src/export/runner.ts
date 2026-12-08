@@ -44,6 +44,7 @@ import {
   rewriteCanonicalJsonl,
   writeSelectedFormats,
 } from './writers/index.js'
+import { getClientRateLimiter } from '../telegram/client.js'
 import {
   fetchForumTopics,
   fetchFullChatDetails,
@@ -99,8 +100,17 @@ function safeGet<T>(fn: () => T, fallback: T): T {
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true
+  if (err instanceof DOMException && err.name === 'AbortError') return true
   if (err instanceof Error) {
     return err.name === 'AbortError' || err.message === 'Aborted'
+  }
+  if (
+    err &&
+    typeof err === 'object' &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  ) {
+    return true
   }
   return false
 }
@@ -258,8 +268,19 @@ function computeExportStats(params: {
     avatarsDownloaded: number
   }
   durationMs: number
+  floodWaitsCount: number
+  floodWaitTotalSeconds: number
 }): ExportStats {
-  const { messages, topics, chat, senders, mediaRunStats, durationMs } = params
+  const {
+    messages,
+    topics,
+    chat,
+    senders,
+    mediaRunStats,
+    durationMs,
+    floodWaitsCount,
+    floodWaitTotalSeconds,
+  } = params
 
   let migratedMessages = 0
   let serviceMessages = 0
@@ -332,6 +353,8 @@ function computeExportStats(params: {
     avatarsDownloaded,
     bytesDownloaded: mediaRunStats.bytesDownloaded,
     durationMs,
+    floodWaitsCount,
+    floodWaitTotalSeconds,
   }
 }
 
@@ -365,11 +388,40 @@ export async function exportGroups(
   })
 
   const activeClient: TelegramClient = takeout.client
+  const rateLimiter = getClientRateLimiter(activeClient) ?? getClientRateLimiter(client)
+  let activeChatId: number | undefined
+  let chatFloodWaits = 0
+  let chatFloodWaitSeconds = 0
+  let lastLimiterFloodWaitAt = 0
 
   let anyInterrupted = false
   let fatalError = false
 
   try {
+    if (rateLimiter) {
+      emit({
+        type: 'rate_limit_info',
+        summary: rateLimiter.getSummary(takeout.active),
+        isTakeout: takeout.active,
+      })
+
+      rateLimiter.setFloodWaitListener((info) => {
+        chatFloodWaits++
+        chatFloodWaitSeconds += info.waitSeconds
+        lastLimiterFloodWaitAt = Date.now()
+        emit({
+          type: 'flood_wait',
+          chatId: activeChatId,
+          seconds: info.waitSeconds,
+          reason: `Telegram rate limit (${info.method})`,
+          bucket: info.bucket,
+          method: info.method,
+          adaptedRateSummary: info.adaptedRateSummary,
+          isTakeout: info.isTakeout,
+        })
+      })
+    }
+
     for (let groupIndex = 0; groupIndex < queue.length; groupIndex++) {
       if (abortSignal?.aborted) {
         anyInterrupted = true
@@ -377,6 +429,11 @@ export async function exportGroups(
       }
 
       const group = queue[groupIndex]!
+      activeChatId = group.id
+      chatFloodWaits = 0
+      chatFloodWaitSeconds = 0
+      lastLimiterFloodWaitAt = 0
+
       const startedAtMs = Date.now()
       const exportedAt = new Date().toISOString()
       const groupDir = getGroupOutputDir(options.outDir, group, { organizeByType })
@@ -397,6 +454,11 @@ export async function exportGroups(
       const manifestPath = path.join(groupDir, 'manifest.json')
 
       const onFloodWait = (seconds: number, _attempt: number, reason: string): void => {
+        if (rateLimiter && Date.now() - lastLimiterFloodWaitAt < 2_000) {
+          return
+        }
+        chatFloodWaits++
+        chatFloodWaitSeconds += seconds
         emit({ type: 'flood_wait', chatId: group.id, seconds, reason })
       }
       const onWarning = (message: string): void => {
@@ -1280,6 +1342,8 @@ export async function exportGroups(
         senders: sendersRecord,
         mediaRunStats: mediaManager.getStats(),
         durationMs: Date.now() - startedAtMs,
+        floodWaitsCount: chatFloodWaits,
+        floodWaitTotalSeconds: chatFloodWaitSeconds,
       })
 
       const manifest: ExportManifest = {
@@ -1307,6 +1371,8 @@ export async function exportGroups(
           useTakeout: options.useTakeout,
           organizeByType,
           channelComments: channelCommentsMode,
+          rateLimitPreset:
+            options.rateLimits?.preset ?? rateLimiter?.config.preset ?? 'safe',
         },
         stats,
         failedMediaCount: state.failedMedia.length,
@@ -1361,6 +1427,10 @@ export async function exportGroups(
     fatalError = true
     throw err
   } finally {
+    activeChatId = undefined
+    if (rateLimiter) {
+      rateLimiter.setFloodWaitListener(null)
+    }
     try {
       await takeout.finish(!anyInterrupted && !fatalError)
     } catch {

@@ -22,7 +22,25 @@ import {
   type GroupKind,
 } from '../export/schema.js'
 import { serializePeerAsSender } from '../export/serializer.js'
+import { getClientRateLimiter } from './client.js'
 import { withFloodWaitRetry } from './errors.js'
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  if (err instanceof DOMException && err.name === 'AbortError') return true
+  if (err instanceof Error) {
+    return err.name === 'AbortError' || err.message === 'Aborted'
+  }
+  if (
+    err &&
+    typeof err === 'object' &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  ) {
+    return true
+  }
+  return false
+}
 
 function safeGet<T>(fn: () => T, fallback: T): T {
   try {
@@ -333,6 +351,7 @@ export async function discoverChats(
   opts: DiscoverChatsOptions = {},
 ): Promise<DiscoveredChat[]> {
   const includeArchived = opts.includeArchived ?? true
+  const rateLimiter = getClientRateLimiter(client)
 
   const dialogs = await withFloodWaitRetry(
     async () => {
@@ -350,6 +369,9 @@ export async function discoverChats(
     {
       onFloodWait: opts.onFloodWait,
       abortSignal: opts.abortSignal,
+      rateLimiter,
+      middlewareHandledFloodWait: Boolean(rateLimiter),
+      bucket: 'metadata',
     },
   )
 
@@ -401,9 +423,13 @@ export async function resolveChatOutsideDialogs(
   const trimmed = identifier.trim()
   if (!trimmed) return null
 
+  const rateLimiter = getClientRateLimiter(client)
   const retryOpts = {
     onFloodWait: opts.onFloodWait,
     abortSignal: opts.abortSignal,
+    rateLimiter,
+    middlewareHandledFloodWait: Boolean(rateLimiter),
+    bucket: 'resolve' as const,
   }
 
   let peer: Peer | null = null
@@ -439,7 +465,7 @@ export async function resolveChatOutsideDialogs(
       peer = await withFloodWaitRetry(() => client.getPeer(handle), retryOpts)
     }
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       throw err
     }
     return null
@@ -525,15 +551,20 @@ export async function fetchFullChatDetails(
     abortSignal?: AbortSignal
   } = {},
 ): Promise<FullChatDetailsResult> {
+  const rateLimiter = getClientRateLimiter(client)
+
   if (isUserChatKind(target.kind)) {
     let fullUser: FullUser | null = null
     try {
       fullUser = await withFloodWaitRetry(() => client.getFullUser(target.id), {
         onFloodWait: opts.onFloodWait,
         abortSignal: opts.abortSignal,
+        rateLimiter,
+        middlewareHandledFloodWait: Boolean(rateLimiter),
+        bucket: 'metadata',
       })
     } catch (err) {
-      if (opts.abortSignal?.aborted) {
+      if (isAbortError(err, opts.abortSignal)) {
         throw err
       }
       fullUser = null
@@ -682,9 +713,12 @@ export async function fetchFullChatDetails(
     fullChat = await withFloodWaitRetry(() => client.getFullChat(target.id), {
       onFloodWait: opts.onFloodWait,
       abortSignal: opts.abortSignal,
+      rateLimiter,
+      middlewareHandledFloodWait: Boolean(rateLimiter),
+      bucket: 'metadata',
     })
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       throw err
     }
     fullChat = null
@@ -811,6 +845,8 @@ export async function fetchForumTopics(
     abortSignal?: AbortSignal
   } = {},
 ): Promise<ExportedTopic[]> {
+  const rateLimiter = getClientRateLimiter(client)
+
   try {
     const topicsById = new Map<number, ExportedTopic>()
 
@@ -847,6 +883,9 @@ export async function fetchForumTopics(
       {
         onFloodWait: opts.onFloodWait,
         abortSignal: opts.abortSignal,
+        rateLimiter,
+        middlewareHandledFloodWait: Boolean(rateLimiter),
+        bucket: 'metadata',
       },
     )
 
@@ -858,7 +897,7 @@ export async function fetchForumTopics(
     })
     return topics
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       throw err
     }
     return []
@@ -882,6 +921,7 @@ export async function fetchGroupMembers(
   } = {},
 ): Promise<FetchedGroupMember[]> {
   const seen = new Map<number, FetchedGroupMember>()
+  const rateLimiter = getClientRateLimiter(client)
   let isRetry = false
 
   try {
@@ -915,10 +955,13 @@ export async function fetchGroupMembers(
       {
         onFloodWait: opts.onFloodWait,
         abortSignal: opts.abortSignal,
+        rateLimiter,
+        middlewareHandledFloodWait: Boolean(rateLimiter),
+        bucket: 'members',
       },
     )
   } catch (err) {
-    if (opts.abortSignal?.aborted) {
+    if (isAbortError(err, opts.abortSignal)) {
       throw err
     }
     opts.onWarning?.(
