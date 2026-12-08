@@ -1,7 +1,7 @@
 {
   "name": "telegram-exporter",
-  "version": "1.0.0",
-  "description": "CLI tool to connect a Telegram account, select group chats (including supergroups and forums), and export full messages and media.",
+  "version": "1.1.0",
+  "description": "CLI tool to connect a Telegram account and export ALL chat types (private messages, Saved Messages, bots, channels, groups, supergroups, forums, gigagroups, and monoforums) with full messages, comments, avatars, and media.",
   "type": "module",
   "bin": {
     "tg-export": "./dist/cli.js",

@@ -190,6 +190,7 @@ export function buildMediaRelativePath(
   fileName: string | null,
   mimeType: string | null,
   isFromMigratedGroup?: boolean,
+  isComment?: boolean,
 ): string {
   const subdir = MEDIA_SUBDIRS[category]
   const ext = inferExtension(mimeType, fileName, category)
@@ -218,7 +219,12 @@ export function buildMediaRelativePath(
     }
   }
 
-  const parts = [isFromMigratedGroup ? `mig_msg_${messageId}` : `msg_${messageId}`]
+  const stemPrefix = isComment
+    ? `cmt_msg_${messageId}`
+    : isFromMigratedGroup
+      ? `mig_msg_${messageId}`
+      : `msg_${messageId}`
+  const parts = [stemPrefix]
   if (uidFragment) {
     parts.push(uidFragment)
   }
@@ -257,6 +263,7 @@ export interface MediaDownloadRequest {
   sourceChatId: number
   messageId: number
   isFromMigratedGroup?: boolean
+  isComment?: boolean
   category: MediaCategory
   location: FileDownloadLocation
   fileUniqueId: string | null
@@ -447,11 +454,19 @@ function buildRetryRequestFromMessage(
     fileSize = typeof msg.action.photo.fileSize === 'number' ? msg.action.photo.fileSize : null
   }
 
+  const isComment = Boolean(rec.targetPath && /(?:^|\/)cmt_msg_/.test(rec.targetPath))
+  const isFromMigratedGroup = isComment
+    ? false
+    : rec.targetPath
+      ? /(?:^|\/)mig_msg_/.test(rec.targetPath)
+      : rec.sourceChatId !== rec.chatId
+
   return {
     chatId: rec.chatId,
     sourceChatId: rec.sourceChatId,
     messageId: rec.messageId,
-    isFromMigratedGroup: rec.sourceChatId !== rec.chatId,
+    isFromMigratedGroup,
+    isComment,
     category,
     location,
     fileUniqueId,
@@ -747,8 +762,10 @@ export class MediaDownloadManager {
       }
     }
 
-    const isFromMigratedGroup =
-      req.isFromMigratedGroup ?? req.sourceChatId !== req.chatId
+    const isComment = Boolean(req.isComment)
+    const isFromMigratedGroup = isComment
+      ? false
+      : (req.isFromMigratedGroup ?? req.sourceChatId !== req.chatId)
     const relPath = buildMediaRelativePath(
       req.category,
       req.messageId,
@@ -756,6 +773,7 @@ export class MediaDownloadManager {
       req.fileName,
       req.mimeType,
       isFromMigratedGroup,
+      isComment,
     )
     const dedupKey = req.fileUniqueId ? `uid:${req.fileUniqueId}` : `path:${relPath}`
 

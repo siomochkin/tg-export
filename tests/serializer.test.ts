@@ -597,6 +597,253 @@ describe('serializeMessage - senders, replies, forwards, forums, entities, react
     const bundle = serializeMessage(msg, makeBaseContext())
     expect(bundle.message.link).toBeNull()
   })
+
+  it('serializes Saved Messages (fromSelf=true even when isOutgoing=false) with savedPeerId & savedPeerName registered in senders', () => {
+    const savedSourceAvatar = { uniqueFileId: 'saved_src_av' }
+    const savedSourceChannel = makeChatPeer({
+      id: -100444555,
+      chatType: 'channel',
+      title: 'Bookmark Source Channel',
+      username: 'bookmark_src',
+      photo: { big: savedSourceAvatar },
+    })
+
+    const savedMsg = makeMockMessage({
+      id: 701,
+      isOutgoing: false,
+      sender: makeUserPeer({ id: SELF_ID, isSelf: false, displayName: 'Owner' }),
+      savedPeerId: -100444555,
+      savedPeer: savedSourceChannel,
+      text: 'Saved article link',
+    })
+
+    const bundle = serializeMessage(
+      savedMsg,
+      makeBaseContext({ chatId: SELF_ID, sourceChatId: SELF_ID, chatKind: 'saved' }),
+    )
+    expect(bundle.message.isOutgoing).toBe(false)
+    expect(bundle.message.fromSelf).toBe(true)
+    expect(bundle.message.savedPeerId).toBe(-100444555)
+    expect(bundle.message.savedPeerName).toBe('Bookmark Source Channel')
+    expect(bundle.senders.find((s) => s.key === `user:${SELF_ID}`)?.isSelf).toBe(true)
+    expect(bundle.senders.find((s) => s.key === 'channel:-100444555')).toMatchObject({
+      id: -100444555,
+      displayName: 'Bookmark Source Channel',
+      username: 'bookmark_src',
+    })
+    expect(
+      bundle.avatars.some(
+        (av) => av.senderKey === 'channel:-100444555' && av.uniqueId === 'saved_src_av',
+      ),
+    ).toBe(true)
+
+    // When only savedPeerId is available (savedPeer is null), savedPeerName stays null
+    const savedIdOnly = serializeMessage(
+      makeMockMessage({
+        id: 702,
+        isOutgoing: false,
+        sender: makeUserPeer({ id: SELF_ID, isSelf: false, displayName: 'Owner' }),
+        savedPeerId: 9988,
+        savedPeer: null,
+      }),
+      makeBaseContext({ chatId: SELF_ID, sourceChatId: SELF_ID, chatKind: 'saved' }),
+    )
+    expect(savedIdOnly.message.fromSelf).toBe(true)
+    expect(savedIdOnly.message.savedPeerId).toBe(9988)
+    expect(savedIdOnly.message.savedPeerName).toBeNull()
+  })
+
+  it('serializes broadcast channel posts (isChannelPost, repliesCount, channel-authored vs user-authored fromSelf) and comment metadata', () => {
+    const channelId = -100888777
+    const channelPeer = makeChatPeer({
+      id: channelId,
+      chatType: 'channel',
+      title: 'Release Announcements',
+      username: 'release_ann',
+    })
+
+    // Channel-authored post (even if isOutgoing=true as admin) -> fromSelf MUST be false
+    const channelAuthored = serializeMessage(
+      makeMockMessage({
+        id: 801,
+        isOutgoing: true,
+        isChannelPost: true,
+        sender: channelPeer,
+        signature: 'Editorial Team',
+        views: 1520,
+        forwards: 44,
+        replies: { count: 7, hasComments: true, discussion: -100888999 },
+        text: 'v1.1.0 is live!',
+      }),
+      makeBaseContext({ chatId: channelId, sourceChatId: channelId, chatKind: 'channel' }),
+    )
+    expect(channelAuthored.message).toMatchObject({
+      isChannelPost: true,
+      fromSelf: false,
+      senderType: 'channel',
+      senderKey: `channel:${channelId}`,
+      authorSignature: 'Editorial Team',
+      views: 1520,
+      forwards: 44,
+      repliesCount: 7,
+    })
+    expect(channelAuthored.message.isComment).toBeUndefined()
+    expect(channelAuthored.message.parentPostId).toBeUndefined()
+
+    // User-authored post in a channel (e.g. profile-signed post by owner) -> fromSelf is true
+    const userAuthored = serializeMessage(
+      makeMockMessage({
+        id: 802,
+        isOutgoing: true,
+        isChannelPost: true,
+        sender: makeUserPeer({ id: SELF_ID, isSelf: true, displayName: 'Owner' }),
+        replies: { count: 0, hasComments: false },
+      }),
+      makeBaseContext({ chatId: channelId, sourceChatId: channelId, chatKind: 'channel' }),
+    )
+    expect(userAuthored.message.isChannelPost).toBe(true)
+    expect(userAuthored.message.fromSelf).toBe(true)
+    expect(userAuthored.message.senderType).toBe('user')
+    expect(userAuthored.message.repliesCount).toBe(0)
+
+    // Comment context adds isComment and parentPostId
+    const commentBundle = serializeMessage(
+      makeMockMessage({
+        id: 9001,
+        text: 'Congrats on the release!',
+      }),
+      makeBaseContext({
+        chatId: channelId,
+        sourceChatId: -100888999,
+        chatKind: 'supergroup',
+        isComment: true,
+        parentPostId: 801,
+      }),
+    )
+    expect(commentBundle.message.isComment).toBe(true)
+    expect(commentBundle.message.parentPostId).toBe(801)
+    expect(commentBundle.message.sourceChatId).toBe(-100888999)
+    expect(commentBundle.message.chatId).toBe(channelId)
+  })
+
+  it('serializes bot & channel replyMarkup (inline URL + callback, reply keyboard, reply_hide, force_reply)', () => {
+    // 1. Inline markup with mtcute TL keyboardInlineButton objects & legacy TL fallback
+    const inlineMsg = serializeMessage(
+      makeMockMessage({
+        id: 810,
+        markup: {
+          type: 'inline',
+          buttons: [
+            [
+              {
+                _: 'keyboardInlineButton',
+                text: 'Open Docs',
+                type: { _: 'inlineButtonTypeUrl', url: 'https://docs.example.com' },
+              },
+              {
+                _: 'keyboardInlineButton',
+                text: 'Approve',
+                type: { _: 'inlineButtonTypeCallback', data: new Uint8Array([1, 2]) },
+              },
+            ],
+            [
+              {
+                _: 'keyboardInlineButton',
+                text: 'Launch App',
+                type: { _: 'inlineButtonTypeWebView', url: 'https://app.example.com' },
+              },
+              {
+                _: 'keyboardButtonUrl',
+                text: 'Legacy Link',
+                url: 'https://legacy.example.com',
+              },
+            ],
+          ],
+        },
+      }),
+      makeBaseContext({ chatKind: 'bot' }),
+    )
+    expect(inlineMsg.message.replyMarkup).toEqual({
+      kind: 'inline',
+      rows: [
+        [
+          { text: 'Open Docs', type: 'url', url: 'https://docs.example.com' },
+          { text: 'Approve', type: 'callback' },
+        ],
+        [
+          { text: 'Launch App', type: 'web_view', url: 'https://app.example.com' },
+          { text: 'Legacy Link', type: 'url', url: 'https://legacy.example.com' },
+        ],
+      ],
+    })
+
+    // 2. Reply keyboard markup
+    const replyKbMsg = serializeMessage(
+      makeMockMessage({
+        id: 811,
+        markup: {
+          type: 'reply',
+          buttons: [
+            [
+              {
+                _: 'keyboardButton',
+                text: 'Yes',
+                type: { _: 'buttonTypeDefault' },
+              },
+              {
+                _: 'keyboardButton',
+                text: 'Share Phone',
+                type: { _: 'buttonTypeRequestPhone' },
+              },
+            ],
+            [
+              {
+                text: 'Direct String Type',
+                type: 'request_geo',
+              },
+            ],
+          ],
+        },
+      }),
+      makeBaseContext({ chatKind: 'bot' }),
+    )
+    expect(replyKbMsg.message.replyMarkup).toEqual({
+      kind: 'reply',
+      rows: [
+        [
+          { text: 'Yes', type: 'default' },
+          { text: 'Share Phone', type: 'request_phone' },
+        ],
+        [{ text: 'Direct String Type', type: 'request_geo' }],
+      ],
+    })
+
+    // 3. reply_hide
+    const hideMsg = serializeMessage(
+      makeMockMessage({
+        id: 812,
+        markup: { type: 'reply_hide', selective: false },
+      }),
+      makeBaseContext({ chatKind: 'bot' }),
+    )
+    expect(hideMsg.message.replyMarkup).toEqual({
+      kind: 'reply_hide',
+      rows: [],
+    })
+
+    // 4. force_reply
+    const forceMsg = serializeMessage(
+      makeMockMessage({
+        id: 813,
+        markup: { type: 'force_reply', singleUse: true },
+      }),
+      makeBaseContext({ chatKind: 'bot' }),
+    )
+    expect(forceMsg.message.replyMarkup).toEqual({
+      kind: 'force_reply',
+      rows: [],
+    })
+  })
 })
 
 describe('serializeMessage - service actions', () => {
@@ -773,6 +1020,135 @@ describe('serializeMessage - service actions', () => {
       makeBaseContext(),
     )
     expect(ttlDisabled.message.action?.summary).toBe('Disabled auto-delete timer')
+  })
+
+  it('serializes enriched 1-on-1 DM call service actions (duration, missed, busy, voice vs video)', () => {
+    const dmCtx = makeBaseContext({ chatId: 2001, sourceChatId: 2001, chatKind: 'private' })
+
+    const voiceDuration = serializeMessage(
+      makeMockMessage({
+        id: 21,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: false,
+          duration: 125,
+          reason: { _: 'phoneCallDiscardReasonHangup' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(voiceDuration.message.action).toEqual({
+      type: 'call',
+      summary: 'Voice call (2m 5s)',
+      duration: 125,
+      extra: { reason: 'phoneCallDiscardReasonHangup', isVideo: false },
+    })
+
+    const videoDuration = serializeMessage(
+      makeMockMessage({
+        id: 22,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: true,
+          duration: 65,
+          reason: { _: 'phoneCallDiscardReasonHangup' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(videoDuration.message.action?.summary).toBe('Video call (1m 5s)')
+    expect(videoDuration.message.action?.extra).toEqual({
+      reason: 'phoneCallDiscardReasonHangup',
+      isVideo: true,
+    })
+
+    const missedVoice = serializeMessage(
+      makeMockMessage({
+        id: 23,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: false,
+          duration: 0,
+          reason: { _: 'phoneCallDiscardReasonMissed' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(missedVoice.message.action?.summary).toBe('Missed voice call')
+
+    const missedVideo = serializeMessage(
+      makeMockMessage({
+        id: 24,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: true,
+          duration: 0,
+          reason: { _: 'phoneCallDiscardReasonMissed' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(missedVideo.message.action?.summary).toBe('Missed video call')
+
+    const busyVoice = serializeMessage(
+      makeMockMessage({
+        id: 25,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: false,
+          duration: 0,
+          reason: { _: 'phoneCallDiscardReasonBusy' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(busyVoice.message.action?.summary).toBe('Declined voice call')
+
+    const busyVideo = serializeMessage(
+      makeMockMessage({
+        id: 26,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: true,
+          duration: 0,
+          reason: { _: 'phoneCallDiscardReasonBusy' },
+        },
+      }),
+      dmCtx,
+    )
+    expect(busyVideo.message.action?.summary).toBe('Declined video call')
+
+    const bareCall = serializeMessage(
+      makeMockMessage({
+        id: 27,
+        isService: true,
+        text: '',
+        action: {
+          type: 'call',
+          isVideo: false,
+          duration: undefined,
+          reason: undefined,
+        },
+      }),
+      dmCtx,
+    )
+    expect(bareCall.message.action).toEqual({
+      type: 'call',
+      summary: 'Voice call',
+      duration: undefined,
+    })
   })
 })
 

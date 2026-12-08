@@ -1,9 +1,51 @@
-export const EXPORT_SCHEMA_VERSION = '1.0.0'
-export const EXPORTER_VERSION = '1.0.0'
+export const EXPORT_SCHEMA_VERSION = '1.1.0'
+export const EXPORTER_VERSION = '1.1.0'
 
 export type ExportFormat = 'jsonl' | 'json' | 'md' | 'html'
 
 export type GroupKind = 'group' | 'supergroup' | 'forum' | 'gigagroup'
+
+export type ChatKind =
+  | 'private'
+  | 'saved'
+  | 'bot'
+  | 'channel'
+  | 'monoforum'
+  | GroupKind
+
+export const GROUP_CHAT_KINDS: readonly GroupKind[] = [
+  'group',
+  'supergroup',
+  'forum',
+  'gigagroup',
+] as const
+
+export const ALL_CHAT_KINDS: readonly ChatKind[] = [
+  'private',
+  'saved',
+  'bot',
+  'channel',
+  'group',
+  'supergroup',
+  'forum',
+  'gigagroup',
+  'monoforum',
+] as const
+
+export function isGroupChatKind(kind: ChatKind): kind is GroupKind {
+  return (
+    kind === 'group' ||
+    kind === 'supergroup' ||
+    kind === 'forum' ||
+    kind === 'gigagroup'
+  )
+}
+
+export function isUserChatKind(kind: ChatKind): boolean {
+  return kind === 'private' || kind === 'saved' || kind === 'bot'
+}
+
+export type ChannelCommentsMode = 'none' | 'inline' | 'separate' | 'both'
 
 export type MediaCategory =
   | 'photo'
@@ -26,11 +68,11 @@ export const ALL_MEDIA_CATEGORIES: readonly MediaCategory[] = [
   'document',
 ] as const
 
-export interface DiscoveredGroup {
+export interface DiscoveredChat {
   id: number
   title: string
   username: string | null
-  kind: GroupKind
+  kind: ChatKind
   isForum: boolean
   isArchived: boolean
   isPinned: boolean
@@ -46,14 +88,24 @@ export interface DiscoveredGroup {
   migratedFromChatId: number | null
   migratedToChatId: number | null
   hasPhoto: boolean
+  phoneNumber?: string | null
+  isBot?: boolean
+  isDeleted?: boolean
+  isVerified?: boolean
+  isSupport?: boolean
+  isSelf?: boolean
+  isResolvedOutsideDialogs?: boolean
 }
+
+/** Backwards-compatible alias for {@link DiscoveredChat}. */
+export type DiscoveredGroup = DiscoveredChat
 
 export interface ExportedChat {
   id: number
   title: string
   username: string | null
   usernames: string[]
-  kind: GroupKind
+  kind: ChatKind
   isForum: boolean
   isArchived: boolean
   isVerified: boolean
@@ -73,6 +125,17 @@ export interface ExportedChat {
     title?: string | null
   } | null
   avatarPath: string | null
+  firstName?: string | null
+  lastName?: string | null
+  phoneNumber?: string | null
+  isBot?: boolean
+  isDeleted?: boolean
+  isSupport?: boolean
+  isPremium?: boolean
+  isBlocked?: boolean
+  hasSignatures?: boolean
+  hasProfileSignatures?: boolean
+  ttlPeriod?: number | null
 }
 
 export interface ExportedTopic {
@@ -151,6 +214,17 @@ export interface ExportedReaction {
   count: number
   chosenBySelf: boolean
   recentReactorIds: number[]
+}
+
+export interface ExportedButton {
+  text: string
+  type: string
+  url?: string
+}
+
+export interface ExportedReplyMarkup {
+  kind: 'inline' | 'reply' | 'reply_hide' | 'force_reply'
+  rows: ExportedButton[][]
 }
 
 export type MediaDownloadStatus =
@@ -311,6 +385,7 @@ export interface ExportedMessage {
   isPinned: boolean
   isSilent: boolean
   isAutomaticForward: boolean
+  isChannelPost?: boolean
   senderId: number | null
   senderKey: string
   senderType: SenderType
@@ -322,7 +397,11 @@ export interface ExportedMessage {
   viaBotId: number | null
   views: number | null
   forwards: number | null
+  repliesCount?: number | null
   ttlPeriod: number | null
+  savedPeerId?: number | null
+  savedPeerName?: string | null
+  replyMarkup?: ExportedReplyMarkup | null
   text: string
   entities: ExportedEntity[]
   replyTo: ExportedReply | null
@@ -331,6 +410,9 @@ export interface ExportedMessage {
   action: ExportedAction | null
   reactions: ExportedReaction[]
   link: string | null
+  isComment?: boolean
+  parentPostId?: number | null
+  comments?: ExportedMessage[]
 }
 
 export interface FailedMediaRecord {
@@ -365,6 +447,7 @@ export interface ExportStats {
   migratedMessages: number
   serviceMessages: number
   ownerMessages: number
+  commentsCount?: number
   uniqueSenders: number
   topicsCount: number
   mediaTotal: number
@@ -400,6 +483,8 @@ export interface ExportManifest {
     toDate: string | null
     includeMigrated: boolean
     useTakeout: boolean
+    organizeByType?: boolean
+    channelComments?: ChannelCommentsMode
   }
   stats: ExportStats
   failedMediaCount: number
@@ -420,6 +505,8 @@ export interface ExportOptions {
   retryFailed: boolean
   fullReexport: boolean
   profile: string
+  organizeByType?: boolean
+  channelComments?: ChannelCommentsMode
 }
 
 export type ExportProgressEvent =
@@ -427,7 +514,7 @@ export type ExportProgressEvent =
       type: 'group_start'
       groupIndex: number
       groupTotal: number
-      group: DiscoveredGroup
+      group: DiscoveredChat
       outputDir: string
     }
   | {
@@ -439,6 +526,7 @@ export type ExportProgressEvent =
         | 'members'
         | 'messages'
         | 'migrated_messages'
+        | 'comments'
         | 'media'
         | 'avatars'
         | 'writers'

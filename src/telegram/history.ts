@@ -1,6 +1,8 @@
 import {
+  Long,
+  Message,
+  PeersIndex,
   tl,
-  type Message,
   type TelegramClient,
 } from '@mtcute/node'
 import { withFloodWaitRetry } from './errors.js'
@@ -34,6 +36,13 @@ export interface GroupHistoryItem {
   message: Message
   sourceChatId: number
   isFromMigratedGroup: boolean
+}
+
+export interface ChannelCommentsFetchOptions {
+  abortSignal?: AbortSignal
+  onFloodWait?: (seconds: number, attempt: number, reason: string) => void
+  onWarning?: (msg: string) => void
+  chunkSize?: number
 }
 
 function formatErrorDetail(err: unknown): string {
@@ -212,5 +221,144 @@ export async function* iterGroupWithMigratedHistory(
     opts.onWarning?.(
       `Could not fetch pre-migration history from basic group ${migratedChatId}: ${formatErrorDetail(err)}`,
     )
+  }
+}
+
+export async function* iterChannelPostCommentsSafe(
+  client: TelegramClient,
+  channelId: number,
+  postId: number,
+  opts: ChannelCommentsFetchOptions = {},
+): AsyncGenerator<Message> {
+  if (opts.abortSignal?.aborted) {
+    return
+  }
+
+  if (
+    typeof client.resolvePeer !== 'function' ||
+    typeof client.call !== 'function'
+  ) {
+    opts.onWarning?.(
+      `Could not fetch comments for channel ${channelId} post #${postId}: client does not support resolvePeer/call`,
+    )
+    return
+  }
+
+  let inputPeer: tl.TypeInputPeer
+  try {
+    inputPeer = await withFloodWaitRetry(() => client.resolvePeer(channelId), {
+      onFloodWait: opts.onFloodWait,
+      abortSignal: opts.abortSignal,
+    })
+  } catch (err) {
+    if (opts.abortSignal?.aborted) {
+      return
+    }
+    opts.onWarning?.(
+      `Could not resolve channel ${channelId} for post #${postId} comments: ${formatErrorDetail(err)}`,
+    )
+    return
+  }
+
+  const chunkSize = Math.max(1, Math.min(100, opts.chunkSize ?? 100))
+  let offsetId = 0
+  let offsetDate = 0
+  let lastOffsetId: number | undefined
+  let totalYielded = 0
+
+  while (true) {
+    if (opts.abortSignal?.aborted) {
+      return
+    }
+
+    let res: tl.messages.TypeMessages
+    try {
+      const currentOffsetId = offsetId
+      const currentOffsetDate = offsetDate
+      res = await withFloodWaitRetry(
+        () =>
+          client.call({
+            _: 'messages.getReplies',
+            peer: inputPeer,
+            msgId: postId,
+            offsetId: currentOffsetId,
+            offsetDate: currentOffsetDate,
+            addOffset: 0,
+            limit: chunkSize,
+            maxId: 0,
+            minId: 0,
+            hash: Long.ZERO,
+          }),
+        {
+          onFloodWait: opts.onFloodWait,
+          abortSignal: opts.abortSignal,
+        },
+      )
+    } catch (err) {
+      if (opts.abortSignal?.aborted) {
+        return
+      }
+      opts.onWarning?.(
+        `Could not fetch comments for channel ${channelId} post #${postId}: ${formatErrorDetail(err)}`,
+      )
+      return
+    }
+
+    if (!res || res._ === 'messages.messagesNotModified') {
+      break
+    }
+
+    const rawMessages = res.messages ?? []
+    if (rawMessages.length === 0) {
+      break
+    }
+
+    const peers = PeersIndex.from(res)
+    const parsed: Message[] = []
+    for (const raw of rawMessages) {
+      if (!raw || raw._ === 'messageEmpty') continue
+      parsed.push(new Message(raw, peers))
+    }
+
+    if (parsed.length === 0) {
+      break
+    }
+
+    for (const msg of parsed) {
+      if (opts.abortSignal?.aborted) {
+        return
+      }
+      totalYielded += 1
+      yield msg
+    }
+
+    const last = parsed[parsed.length - 1]
+    if (!last) {
+      break
+    }
+
+    if (lastOffsetId !== undefined && last.id >= lastOffsetId) {
+      break
+    }
+    if (last.id <= 1) {
+      break
+    }
+    if (res._ === 'messages.messages' && rawMessages.length < chunkSize) {
+      break
+    }
+    if (
+      (res._ === 'messages.channelMessages' ||
+        res._ === 'messages.messagesSlice') &&
+      !res.inexact &&
+      typeof res.count === 'number' &&
+      res.count > 0 &&
+      totalYielded >= res.count
+    ) {
+      break
+    }
+
+    lastOffsetId = last.id
+    offsetId = last.id
+    offsetDate = last.raw.date ?? Math.floor(last.date.getTime() / 1000)
   }
 }

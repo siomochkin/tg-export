@@ -6,6 +6,7 @@ import {
   type MessageAction,
   type MessageEntity,
   type MessageMedia,
+  type ParsedReplyMarkup,
   type Peer,
   type PeerSender,
   type Photo,
@@ -13,13 +14,16 @@ import {
   type User,
 } from '@mtcute/node'
 import type {
+  ChatKind,
   ExportedAction,
+  ExportedButton,
   ExportedEntity,
   ExportedForward,
   ExportedMedia,
   ExportedMessage,
   ExportedReaction,
   ExportedReply,
+  ExportedReplyMarkup,
   ExportedSender,
   MediaCategory,
   SenderType,
@@ -57,6 +61,9 @@ export interface SerializeMessageContext {
   isFromMigratedGroup: boolean
   selfId: number
   isForum: boolean
+  chatKind?: ChatKind
+  isComment?: boolean
+  parentPostId?: number | null
 }
 
 function safeGet<T>(fn: () => T, fallback: T): T {
@@ -173,13 +180,18 @@ export function serializePeerAsSender(
 
   if (peer.type === 'user') {
     const isSelf = Boolean(peer.isSelf) || peer.id === selfId
-    const firstName = peer.firstName ? peer.firstName : null
+    const isDeleted = Boolean(peer.isDeleted)
+    const rawFirstName = safeGet(() => peer.firstName, null)
+    const firstName =
+      isDeleted && peer.raw && !peer.raw.firstName
+        ? null
+        : rawFirstName || null
     const lastName = peer.lastName ? peer.lastName : null
     const joinedName = [firstName, lastName].filter(Boolean).join(' ').trim()
     const displayName =
       peer.displayName?.trim() ||
       joinedName ||
-      (peer.isDeleted ? 'Deleted Account' : `User ${peer.id}`)
+      (isDeleted ? 'Deleted Account' : `User ${peer.id}`)
     const key = getSenderKey('user', peer.id)
 
     const sender: ExportedSender = {
@@ -193,7 +205,7 @@ export function serializePeerAsSender(
       phoneNumber: peer.phoneNumber ?? null,
       isSelf,
       isBot: Boolean(peer.isBot),
-      isDeleted: Boolean(peer.isDeleted),
+      isDeleted,
       isVerified: Boolean(peer.isVerified),
       isPremium: Boolean(peer.isPremium),
       memberStatus: memberMeta?.status ?? null,
@@ -340,7 +352,11 @@ function resolveUserLabel(msg: Message, userId: number): string {
   return `user ${userId}`
 }
 
-function serializeAction(msg: Message, action: MessageAction): ExportedAction | null {
+function serializeAction(
+  msg: Message,
+  action: MessageAction,
+  chatKind?: ChatKind,
+): ExportedAction | null {
   if (!action) {
     if (msg.isService && msg.raw?._ === 'messageService' && msg.raw.action) {
       const rawType = msg.raw.action._
@@ -351,6 +367,8 @@ function serializeAction(msg: Message, action: MessageAction): ExportedAction | 
     }
     return null
   }
+
+  const isChannel = chatKind === 'channel'
 
   switch (action.type) {
     case 'chat_created':
@@ -363,24 +381,24 @@ function serializeAction(msg: Message, action: MessageAction): ExportedAction | 
     case 'channel_created':
       return {
         type: action.type,
-        summary: `Created the supergroup "${action.title}"`,
+        summary: `Created the ${isChannel ? 'channel' : 'supergroup'} "${action.title}"`,
         title: action.title,
       }
     case 'title_changed':
       return {
         type: action.type,
-        summary: `Changed group title to "${action.title}"`,
+        summary: `Changed ${isChannel ? 'channel' : 'group'} title to "${action.title}"`,
         title: action.title,
       }
     case 'photo_changed':
       return {
         type: action.type,
-        summary: 'Updated group photo',
+        summary: `Updated ${isChannel ? 'channel' : 'group'} photo`,
       }
     case 'photo_deleted':
       return {
         type: action.type,
-        summary: 'Removed group photo',
+        summary: `Removed ${isChannel ? 'channel' : 'group'} photo`,
       }
     case 'users_added': {
       const names = action.users.map((uid) => resolveUserLabel(msg, uid))
@@ -523,7 +541,7 @@ function serializeAction(msg: Message, action: MessageAction): ExportedAction | 
     case 'boost_apply':
       return {
         type: action.type,
-        summary: `Boosted the group (${action.count}x)`,
+        summary: `Boosted the ${isChannel ? 'channel' : 'group'} (${action.count}x)`,
         extra: { count: action.count },
       }
     case 'theme_changed':
@@ -613,12 +631,29 @@ function serializeAction(msg: Message, action: MessageAction): ExportedAction | 
         summary: `Scored ${action.score} in game`,
         extra: { score: action.score, gameId: action.gameId.toString() },
       }
-    case 'call':
+    case 'call': {
+      const callKind = action.isVideo ? 'video call' : 'voice call'
+      const callLabel = action.isVideo ? 'Video call' : 'Voice call'
+      const reasonType = action.reason?._
+      let summary: string
+      if (reasonType === 'phoneCallDiscardReasonMissed') {
+        summary = `Missed ${callKind}`
+      } else if (reasonType === 'phoneCallDiscardReasonBusy') {
+        summary = `Declined ${callKind}`
+      } else if (typeof action.duration === 'number' && action.duration > 0) {
+        summary = `${callLabel} (${formatDurationShort(action.duration)})`
+      } else {
+        summary = callLabel
+      }
       return {
         type: action.type,
-        summary: action.isVideo ? 'Video call' : 'Voice call',
+        summary,
         duration: action.duration,
+        ...(reasonType
+          ? { extra: { reason: reasonType, isVideo: Boolean(action.isVideo) } }
+          : {}),
       }
+    }
     default:
       return {
         type: action.type,
@@ -1205,6 +1240,93 @@ function serializeReactions(
   })
 }
 
+function toSnakeLower(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+}
+
+function extractButtonTypeName(raw: string): string {
+  const stripped = raw
+    .replace(/^inputInlineButtonType/, '')
+    .replace(/^inlineButtonType/, '')
+    .replace(/^inputButtonType/, '')
+    .replace(/^buttonType/, '')
+    .replace(/^keyboardInlineButton/, '')
+    .replace(/^keyboardButton/, '')
+  if (!stripped) return 'text'
+  return toSnakeLower(stripped)
+}
+
+function serializeKeyboardButton(btn: unknown): ExportedButton | null {
+  if (!btn || typeof btn !== 'object') return null
+  const record = btn as Record<string, unknown>
+  const text = typeof record.text === 'string' ? record.text : ''
+
+  let buttonType = 'text'
+  let url: string | undefined
+
+  if (
+    record.type &&
+    typeof record.type === 'object' &&
+    '_' in record.type &&
+    typeof (record.type as Record<string, unknown>)._ === 'string'
+  ) {
+    const typeObj = record.type as Record<string, unknown>
+    buttonType = extractButtonTypeName(typeObj._ as string)
+    if (typeof typeObj.url === 'string' && typeObj.url.length > 0) {
+      url = typeObj.url
+    }
+  } else if (typeof record.type === 'string' && record.type.length > 0) {
+    buttonType = record.type
+  } else if (typeof record._ === 'string' && record._.length > 0) {
+    buttonType = extractButtonTypeName(record._)
+  }
+
+  if (!url && typeof record.url === 'string' && record.url.length > 0) {
+    url = record.url
+  }
+
+  return {
+    text,
+    type: buttonType,
+    ...(url !== undefined ? { url } : {}),
+  }
+}
+
+function serializeReplyMarkup(
+  markup: ParsedReplyMarkup | null | undefined,
+): ExportedReplyMarkup | null {
+  if (!markup) return null
+  if (markup.type === 'reply_hide' || markup.type === 'force_reply') {
+    return {
+      kind: markup.type,
+      rows: [],
+    }
+  }
+  if (markup.type === 'inline' || markup.type === 'reply') {
+    const rawRows = Array.isArray(markup.buttons) ? markup.buttons : []
+    const rows: ExportedButton[][] = []
+    for (const rawRow of rawRows) {
+      if (!Array.isArray(rawRow)) continue
+      const parsedRow: ExportedButton[] = []
+      for (const btn of rawRow) {
+        const serialized = serializeKeyboardButton(btn)
+        if (serialized) parsedRow.push(serialized)
+      }
+      if (parsedRow.length > 0) {
+        rows.push(parsedRow)
+      }
+    }
+    return {
+      kind: markup.type,
+      rows,
+    }
+  }
+  return null
+}
+
 export function serializeMessage(
   msg: Message,
   ctx: SerializeMessageContext,
@@ -1280,11 +1402,19 @@ export function serializeMessage(
     }
   }
 
+  const isChannelPost = Boolean(safeGet(() => msg.isChannelPost, false))
   const isOutgoing = Boolean(msg.isOutgoing)
-  const fromSelf =
-    isOutgoing ||
-    (primarySender.type === 'user' && primarySender.isSelf) ||
-    primarySender.id === ctx.selfId
+  let fromSelf: boolean
+  if (ctx.chatKind === 'saved') {
+    fromSelf = true
+  } else if (isChannelPost && primarySender.type === 'channel') {
+    fromSelf = false
+  } else {
+    fromSelf =
+      isOutgoing ||
+      (primarySender.type === 'user' && primarySender.isSelf) ||
+      primarySender.id === ctx.selfId
+  }
 
   if (fromSelf && primarySender.type === 'user' && !primarySender.isSelf) {
     primarySender = { ...primarySender, isSelf: true }
@@ -1293,7 +1423,7 @@ export function serializeMessage(
 
   // Action & Media
   const parsedAction = safeGet<MessageAction>(() => msg.action, null)
-  const exportedAction = serializeAction(msg, parsedAction)
+  const exportedAction = serializeAction(msg, parsedAction, ctx.chatKind)
   const parsedMedia = safeGet<MessageMedia>(() => msg.media, null)
   const { media: exportedMedia, download: mediaDownload } = serializeMedia(
     msg,
@@ -1439,6 +1569,23 @@ export function serializeMessage(
   // Reactions
   const exportedReactions = serializeReactions(msg, ctx.selfId, recordPeer)
 
+  // Replies count, saved peer, and reply markup
+  const repliesCount = safeGet<number | null>(() => msg.replies?.count ?? null, null)
+  const savedPeerId = safeGet<number | null>(() => msg.savedPeerId ?? null, null)
+  let savedPeerName: string | null = null
+  const savedPeer = safeGet<Peer | null>(() => msg.savedPeer ?? null, null)
+  if (savedPeer) {
+    const { sender: savedSender, avatar: savedAvatar } = serializePeerAsSender(
+      savedPeer,
+      ctx.selfId,
+    )
+    recordSender(savedSender, savedAvatar)
+    savedPeerName = savedSender.displayName
+  }
+  const replyMarkup = serializeReplyMarkup(
+    safeGet<ParsedReplyMarkup | null>(() => msg.markup, null),
+  )
+
   // Dates
   const date = msg.date
   const editDate = msg.editDate
@@ -1461,6 +1608,7 @@ export function serializeMessage(
     isPinned: Boolean(msg.isPinned),
     isSilent: Boolean(msg.isSilent),
     isAutomaticForward: safeGet(() => Boolean(msg.isAutomaticForward), false),
+    isChannelPost,
     senderId: primarySender.id,
     senderKey: primarySender.key,
     senderType: primarySender.type,
@@ -1472,7 +1620,11 @@ export function serializeMessage(
     viaBotId,
     views: msg.views ?? null,
     forwards: msg.forwards ?? null,
+    repliesCount,
     ttlPeriod: msg.ttlPeriod ?? null,
+    savedPeerId,
+    savedPeerName,
+    replyMarkup,
     text: msg.text ?? '',
     entities: serializeEntities(safeGet(() => msg.entities, [])),
     replyTo: exportedReply,
@@ -1481,6 +1633,10 @@ export function serializeMessage(
     action: exportedAction,
     reactions: exportedReactions,
     link,
+    ...(ctx.isComment ? { isComment: true } : {}),
+    ...(ctx.parentPostId !== undefined && ctx.parentPostId !== null
+      ? { parentPostId: ctx.parentPostId }
+      : {}),
   }
 
   return {
