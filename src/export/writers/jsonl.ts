@@ -77,7 +77,27 @@ export function deduplicateAndSortMessages(
 ): ExportedMessage[] {
   const deduped = new Map<string, ExportedMessage>()
   for (const msg of messages) {
-    deduped.set(`${msg.sourceChatId}:${msg.id}`, msg)
+    const key = `${msg.sourceChatId}:${msg.id}`
+    const existing = deduped.get(key)
+
+    let normalized = msg
+    if (msg.comments && msg.comments.length > 0) {
+      const mergedComments =
+        existing?.comments && existing.comments.length > 0
+          ? [...existing.comments, ...msg.comments]
+          : msg.comments
+      normalized = {
+        ...msg,
+        comments: deduplicateAndSortMessages(mergedComments),
+      }
+    } else if (existing?.comments && existing.comments.length > 0) {
+      normalized = {
+        ...msg,
+        comments: deduplicateAndSortMessages(existing.comments),
+      }
+    }
+
+    deduped.set(key, normalized)
   }
 
   return Array.from(deduped.values()).sort((a, b) => {

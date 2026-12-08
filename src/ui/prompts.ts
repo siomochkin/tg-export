@@ -1,25 +1,58 @@
-import { checkbox, confirm, input } from '@inquirer/prompts'
+import { checkbox, confirm, input, select } from '@inquirer/prompts'
 import { DEFAULT_PROFILE } from '../config/paths.js'
 import {
+  ALL_CHAT_KINDS,
   ALL_MEDIA_CATEGORIES,
-  type DiscoveredGroup,
+  GROUP_CHAT_KINDS,
+  isGroupChatKind,
+  type ChannelCommentsMode,
+  type ChatKind,
+  type DiscoveredChat,
   type ExportFormat,
   type ExportOptions,
-  type GroupKind,
   type MediaCategory,
 } from '../export/schema.js'
 
 const ALL_EXPORT_FORMATS: readonly ExportFormat[] = ['jsonl', 'json', 'md', 'html'] as const
+const ALL_CHANNEL_COMMENTS_MODES: readonly ChannelCommentsMode[] = [
+  'none',
+  'inline',
+  'separate',
+  'both',
+] as const
 
 const EXPORT_FORMAT_SET = new Set<string>(ALL_EXPORT_FORMATS)
 const MEDIA_CATEGORY_SET = new Set<string>(ALL_MEDIA_CATEGORIES)
+const CHAT_KIND_SET = new Set<string>(ALL_CHAT_KINDS)
+const CHANNEL_COMMENTS_MODE_SET = new Set<string>(ALL_CHANNEL_COMMENTS_MODES)
 
-const KIND_LABELS: Record<GroupKind, string> = {
+export const KIND_LABELS: Record<ChatKind, string> = {
+  private: 'Private',
+  saved: 'Saved Messages',
+  bot: 'Bot',
+  channel: 'Channel',
+  monoforum: 'Channel DM',
   group: 'Group',
   supergroup: 'Supergroup',
   forum: 'Forum',
   gigagroup: 'Gigagroup',
 }
+
+const CHAT_TYPE_ALIASES: Record<string, readonly ChatKind[]> = {
+  groups: GROUP_CHAT_KINDS,
+  dms: ['private', 'saved'],
+  dm: ['private', 'saved'],
+  users: ['private', 'saved', 'bot'],
+  channels: ['channel'],
+  bots: ['bot'],
+  monoforums: ['monoforum'],
+}
+
+const VALID_CHAT_TYPE_HELP = [
+  'all',
+  ...ALL_CHAT_KINDS,
+  ...Object.keys(CHAT_TYPE_ALIASES),
+].join(', ')
 
 const BYTE_UNIT_MULTIPLIERS: Record<string, number> = {
   '': 1,
@@ -155,71 +188,271 @@ export function parseMediaTypes(raw: string): MediaCategory[] {
   return result
 }
 
-export function formatGroupChoiceLabel(group: DiscoveredGroup): string {
-  const badge = `[${KIND_LABELS[group.kind]}]`
-  const parts: string[] = [badge, group.title]
+export function parseChatTypeFilters(raw: string): ChatKind[] | null {
+  const tokens = raw
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0)
 
-  if (group.username) {
-    parts.push(`(@${group.username})`)
+  if (tokens.length === 0) {
+    throw new Error(
+      `At least one chat type is required. Valid values: ${VALID_CHAT_TYPE_HELP}.`,
+    )
   }
 
-  if (group.membersCount !== null) {
-    const noun = group.membersCount === 1 ? 'member' : 'members'
-    parts.push(`· ${group.membersCount.toLocaleString('en-US')} ${noun}`)
+  let hasAll = false
+  const result: ChatKind[] = []
+  const seen = new Set<ChatKind>()
+
+  for (const token of tokens) {
+    if (token === 'all') {
+      hasAll = true
+      continue
+    }
+
+    const aliasKinds = CHAT_TYPE_ALIASES[token]
+    if (aliasKinds) {
+      for (const kind of aliasKinds) {
+        if (!seen.has(kind)) {
+          seen.add(kind)
+          result.push(kind)
+        }
+      }
+      continue
+    }
+
+    if (!CHAT_KIND_SET.has(token)) {
+      throw new Error(
+        `Invalid chat type "${token}". Valid values: ${VALID_CHAT_TYPE_HELP}.`,
+      )
+    }
+
+    const kind = token as ChatKind
+    if (!seen.has(kind)) {
+      seen.add(kind)
+      result.push(kind)
+    }
   }
 
-  if (group.isArchived) {
+  if (hasAll) {
+    return null
+  }
+
+  return result
+}
+
+export function parseChannelCommentsMode(raw: string): ChannelCommentsMode {
+  const normalized = raw.trim().toLowerCase()
+  if (!CHANNEL_COMMENTS_MODE_SET.has(normalized)) {
+    throw new Error(
+      `Invalid channel comments mode "${raw}". Valid values: ${ALL_CHANNEL_COMMENTS_MODES.join(', ')}.`,
+    )
+  }
+  return normalized as ChannelCommentsMode
+}
+
+export function formatChatChoiceLabel(chat: DiscoveredChat): string {
+  const badge = `[${KIND_LABELS[chat.kind]}]`
+  const title = chat.kind === 'saved' ? chat.title || 'Saved Messages' : chat.title
+  const parts: string[] = [badge, title]
+
+  if (chat.kind !== 'saved' && chat.username) {
+    parts.push(`(@${chat.username})`)
+  }
+
+  if (chat.kind === 'channel') {
+    if (chat.membersCount !== null) {
+      const noun = chat.membersCount === 1 ? 'subscriber' : 'subscribers'
+      parts.push(`· ${chat.membersCount.toLocaleString('en-US')} ${noun}`)
+    }
+  } else if (chat.kind === 'private' || chat.kind === 'bot') {
+    if (chat.phoneNumber) {
+      const formattedPhone = `+${chat.phoneNumber.replace(/^\+/, '')}`
+      parts.push(`· ${formattedPhone}`)
+    }
+    if (chat.isDeleted) {
+      parts.push('[Deleted]')
+    }
+  } else if (chat.kind !== 'saved') {
+    if (chat.membersCount !== null) {
+      const noun = chat.membersCount === 1 ? 'member' : 'members'
+      parts.push(`· ${chat.membersCount.toLocaleString('en-US')} ${noun}`)
+    }
+  }
+
+  if (chat.isArchived) {
     parts.push('[Archived]')
   }
 
   return parts.join(' ')
 }
 
-function matchesGroupFilter(group: DiscoveredGroup, query: string): boolean {
+export const formatGroupChoiceLabel = formatChatChoiceLabel
+
+function matchesChatFilter(chat: DiscoveredChat, query: string): boolean {
   const needle = query.trim().toLowerCase()
   if (!needle) return true
   const normalizedNeedle = needle.startsWith('@') ? needle.slice(1) : needle
 
-  if (group.title.toLowerCase().includes(needle)) return true
-  if (group.username && group.username.toLowerCase().includes(normalizedNeedle)) return true
-  if (group.kind.toLowerCase().includes(needle)) return true
-  if (KIND_LABELS[group.kind].toLowerCase().includes(needle)) return true
-  if (String(group.id).includes(needle)) return true
-  if (group.isArchived && 'archived'.includes(needle)) return true
+  if (chat.title.toLowerCase().includes(needle)) return true
+  if (chat.username && chat.username.toLowerCase().includes(normalizedNeedle)) return true
+  if (chat.phoneNumber) {
+    const rawPhone = chat.phoneNumber.toLowerCase()
+    const normalizedPhone = rawPhone.replace(/^\+/, '')
+    const normalizedQueryPhone = needle.replace(/[\s\-()]/g, '').replace(/^\+/, '')
+    if (
+      rawPhone.includes(needle) ||
+      `+${normalizedPhone}`.includes(needle) ||
+      (normalizedQueryPhone.length > 0 && normalizedPhone.includes(normalizedQueryPhone))
+    ) {
+      return true
+    }
+  }
+  if (chat.kind.toLowerCase().includes(needle)) return true
+  if (KIND_LABELS[chat.kind].toLowerCase().includes(needle)) return true
+  if (String(chat.id).includes(needle)) return true
+  if (chat.isArchived && 'archived'.includes(needle)) return true
+  if (chat.isDeleted && 'deleted'.includes(needle)) return true
   return false
 }
 
-export async function promptSelectGroups(
-  groups: DiscoveredGroup[],
-): Promise<DiscoveredGroup[]> {
-  if (groups.length === 0) {
+type ChatCategoryChoice =
+  | '__export_everything__'
+  | '__all_pick__'
+  | 'private'
+  | 'saved'
+  | 'bot'
+  | 'channel'
+  | 'groups'
+  | 'monoforum'
+
+export async function promptSelectChats(
+  chats: DiscoveredChat[],
+  opts?: { prefiltered?: boolean },
+): Promise<DiscoveredChat[]> {
+  if (chats.length === 0) {
     return []
   }
 
-  let candidates = groups
+  let pool = chats
 
-  if (groups.length > 15) {
+  if (!opts?.prefiltered && chats.length > 1) {
+    const privateChats = chats.filter((c) => c.kind === 'private')
+    const savedChats = chats.filter((c) => c.kind === 'saved')
+    const botChats = chats.filter((c) => c.kind === 'bot')
+    const channelChats = chats.filter((c) => c.kind === 'channel')
+    const groupChats = chats.filter((c) => isGroupChatKind(c.kind))
+    const monoforumChats = chats.filter((c) => c.kind === 'monoforum')
+
+    const categoryChoices: Array<{ name: string; value: ChatCategoryChoice }> = [
+      {
+        name: `★ Export EVERYTHING (all ${chats.length.toLocaleString('en-US')} chats across all types)`,
+        value: '__export_everything__',
+      },
+      {
+        name: `All chats (${chats.length.toLocaleString('en-US')}) — pick from list`,
+        value: '__all_pick__',
+      },
+    ]
+
+    if (privateChats.length > 0) {
+      categoryChoices.push({
+        name: `Private messages (${privateChats.length.toLocaleString('en-US')})`,
+        value: 'private',
+      })
+    }
+    if (savedChats.length > 0) {
+      categoryChoices.push({
+        name: `Saved Messages (${savedChats.length.toLocaleString('en-US')})`,
+        value: 'saved',
+      })
+    }
+    if (botChats.length > 0) {
+      categoryChoices.push({
+        name: `Bots (${botChats.length.toLocaleString('en-US')})`,
+        value: 'bot',
+      })
+    }
+    if (channelChats.length > 0) {
+      categoryChoices.push({
+        name: `Channels (${channelChats.length.toLocaleString('en-US')})`,
+        value: 'channel',
+      })
+    }
+    if (groupChats.length > 0) {
+      categoryChoices.push({
+        name: `Groups & Supergroups (${groupChats.length.toLocaleString('en-US')})`,
+        value: 'groups',
+      })
+    }
+    if (monoforumChats.length > 0) {
+      categoryChoices.push({
+        name: `Channel DMs / Monoforums (${monoforumChats.length.toLocaleString('en-US')})`,
+        value: 'monoforum',
+      })
+    }
+
+    const chosenCategory = await select<ChatCategoryChoice>({
+      message: `Discovered ${chats.length.toLocaleString('en-US')} chat(s). What would you like to export?`,
+      choices: categoryChoices,
+    })
+
+    if (chosenCategory === '__export_everything__') {
+      return [...chats]
+    }
+
+    switch (chosenCategory) {
+      case 'private':
+        pool = privateChats
+        break
+      case 'saved':
+        pool = savedChats
+        break
+      case 'bot':
+        pool = botChats
+        break
+      case 'channel':
+        pool = channelChats
+        break
+      case 'groups':
+        pool = groupChats
+        break
+      case 'monoforum':
+        pool = monoforumChats
+        break
+      case '__all_pick__':
+      default:
+        pool = chats
+        break
+    }
+  }
+
+  let candidates = pool
+
+  if (pool.length > 15) {
     while (true) {
       const filterText = await input({
-        message: `Found ${groups.length} groups. Filter by title, @username, or type (press Enter to show all):`,
+        message: `Found ${pool.length.toLocaleString('en-US')} chats. Filter by title, @username, phone, or type (press Enter to show all):`,
         default: '',
       })
 
       const trimmed = filterText.trim()
       if (!trimmed) {
-        candidates = groups
+        candidates = pool
         break
       }
 
-      const filtered = groups.filter((group) => matchesGroupFilter(group, trimmed))
+      const filtered = pool.filter((chat) => matchesChatFilter(chat, trimmed))
       if (filtered.length === 0) {
-        console.log(`No groups matched "${trimmed}". Try a different filter or press Enter to show all.`)
+        console.log(
+          `No chats matched "${trimmed}". Try a different filter or press Enter to show all.`,
+        )
         continue
       }
 
       candidates = filtered
       const refine = await confirm({
-        message: `Matched ${filtered.length} of ${groups.length} groups. Proceed to select from these?`,
+        message: `Matched ${filtered.length} of ${pool.length} chats. Proceed to select from these?`,
         default: true,
       })
       if (refine) {
@@ -229,27 +462,35 @@ export async function promptSelectGroups(
   }
 
   const shownNote =
-    candidates.length < groups.length
-      ? ` (${candidates.length} of ${groups.length} shown)`
-      : ` (${groups.length} total)`
+    candidates.length < pool.length
+      ? ` (${candidates.length} of ${pool.length} shown)`
+      : ` (${pool.length} total)`
 
   const selectedIds = await checkbox<number>({
-    message: `Select group(s) to export${shownNote}:`,
+    message: `Select chat(s) to export${shownNote}:`,
     pageSize: 15,
-    choices: candidates.map((group) => ({
-      name: formatGroupChoiceLabel(group),
-      value: group.id,
+    choices: candidates.map((chat) => ({
+      name: formatChatChoiceLabel(chat),
+      value: chat.id,
     })),
     validate: (selected) =>
-      selected.length > 0 ? true : 'Please select at least one group to export.',
+      selected.length > 0 ? true : 'Please select at least one chat to export.',
   })
 
   const selectedSet = new Set(selectedIds)
-  return groups.filter((group) => selectedSet.has(group.id))
+  return pool.filter((chat) => selectedSet.has(chat.id))
+}
+
+export const promptSelectGroups = promptSelectChats
+
+export interface PromptExportOptionsContext {
+  hasChannels?: boolean
+  hasSupergroups?: boolean
 }
 
 export async function promptExportOptions(
   defaults: Partial<ExportOptions>,
+  context?: PromptExportOptionsContext,
 ): Promise<ExportOptions> {
   const defaultOutDir = defaults.outDir ?? './exports'
   const defaultFormats = defaults.formats ?? ['jsonl', 'json']
@@ -288,20 +529,57 @@ export async function promptExportOptions(
       selected.length > 0 ? true : 'Please select at least one output format.',
   })
 
+  const organizeByType = await confirm({
+    message:
+      'Organize exports into folders by chat type (private/, saved/, bots/, channels/, groups/, monoforums/)?',
+    default: defaults.organizeByType ?? true,
+  })
+
   const downloadMedia = await confirm({
     message: 'Download all media attachments (photos, videos, voice, documents, stickers)?',
     default: defaults.downloadMedia ?? true,
   })
 
   const downloadAvatars = await confirm({
-    message: 'Download group and member avatars?',
+    message: 'Download chat and sender avatars?',
     default: defaults.downloadAvatars ?? true,
   })
 
-  const includeMigrated = await confirm({
-    message: 'Include pre-migration basic-group history if available?',
-    default: defaults.includeMigrated ?? true,
-  })
+  const shouldAskChannelComments = context === undefined ? true : Boolean(context.hasChannels)
+  let channelComments: ChannelCommentsMode = defaults.channelComments ?? 'none'
+  if (shouldAskChannelComments) {
+    channelComments = await select<ChannelCommentsMode>({
+      message: 'How should broadcast channel comments be exported?',
+      default: defaults.channelComments ?? 'none',
+      choices: [
+        {
+          name: 'None — export broadcast channel posts only',
+          value: 'none',
+        },
+        {
+          name: 'Inline — attach comment threads directly to each channel post',
+          value: 'inline',
+        },
+        {
+          name: "Separate — also export each channel's linked discussion group separately",
+          value: 'separate',
+        },
+        {
+          name: 'Both — attach inline comments AND export linked discussion groups separately',
+          value: 'both',
+        },
+      ],
+    })
+  }
+
+  const shouldAskMigrated = context === undefined ? true : Boolean(context.hasSupergroups)
+  let includeMigrated = defaults.includeMigrated ?? true
+  if (shouldAskMigrated) {
+    includeMigrated = await confirm({
+      message: 'Include pre-migration basic-group history if available?',
+      default: defaults.includeMigrated ?? true,
+    })
+  }
 
   return {
     outDir: outDirRaw.trim(),
@@ -318,5 +596,7 @@ export async function promptExportOptions(
     retryFailed: defaults.retryFailed ?? false,
     fullReexport: defaults.fullReexport ?? false,
     profile: defaults.profile ?? DEFAULT_PROFILE,
+    organizeByType,
+    channelComments,
   }
 }

@@ -3,13 +3,14 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type {
+  ChatKind,
   ExportedEntity,
   ExportedMedia,
   ExportedMessage,
   ExportedReaction,
+  ExportedReplyMarkup,
   ExportedSender,
   ExportedTopic,
-  GroupKind,
 } from '../schema.js'
 import type { ExportWriterPayload } from './json.js'
 import { deduplicateAndSortMessages } from './jsonl.js'
@@ -411,16 +412,26 @@ export function renderMessageTextMarkdown(
   return renderNode(text, tree)
 }
 
-function formatGroupKindBadge(kind: GroupKind): string {
+function formatChatKindBadge(kind: ChatKind): string {
   switch (kind) {
-    case 'forum':
-      return 'Forum'
-    case 'supergroup':
-      return 'Supergroup'
-    case 'gigagroup':
-      return 'Gigagroup'
+    case 'private':
+      return 'Private'
+    case 'saved':
+      return 'Saved Messages'
+    case 'bot':
+      return 'Bot'
+    case 'channel':
+      return 'Channel'
+    case 'monoforum':
+      return 'Channel DM'
     case 'group':
       return 'Group'
+    case 'supergroup':
+      return 'Supergroup'
+    case 'forum':
+      return 'Forum'
+    case 'gigagroup':
+      return 'Gigagroup'
   }
 }
 
@@ -780,6 +791,180 @@ function renderReactionsMarkdown(reactions: ExportedReaction[]): string {
   return `Reactions: ${parts.join(' · ')}`
 }
 
+function renderReplyMarkupMarkdown(
+  markup?: ExportedReplyMarkup | null,
+): string {
+  if (!markup || !Array.isArray(markup.rows) || markup.rows.length === 0) {
+    return ''
+  }
+  const renderedRows: string[] = []
+  for (const row of markup.rows) {
+    if (!Array.isArray(row) || row.length === 0) continue
+    const buttons = row.map((btn) => {
+      const rawLabel = (btn.text || btn.type || 'Button')
+        .replace(/\r?\n/g, ' ')
+        .trim()
+      const escapedLabel = escapeMdLinkLabel(rawLabel || 'Button')
+      const safeUrl = sanitizeMarkdownUrl(btn.url)
+      if (safeUrl) {
+        return `[${escapedLabel}](${safeUrl})`
+      }
+      return `[${escapedLabel}]`
+    })
+    if (buttons.length > 0) {
+      renderedRows.push(buttons.join(' · '))
+    }
+  }
+  if (renderedRows.length === 0) return ''
+  return renderedRows
+    .map((rowStr, idx) => (idx === 0 ? `> Buttons: ${rowStr}` : `> ${rowStr}`))
+    .join('\n')
+}
+
+function renderChannelPostFooterMarkdown(msg: ExportedMessage): string {
+  const metricParts: string[] = []
+  if (msg.views !== null && msg.views !== undefined) {
+    metricParts.push(`Views: ${msg.views.toLocaleString('en-US')}`)
+  }
+  if (msg.forwards !== null && msg.forwards !== undefined) {
+    metricParts.push(`Forwards: ${msg.forwards.toLocaleString('en-US')}`)
+  }
+  const commentsTotal =
+    msg.comments && msg.comments.length > 0
+      ? Math.max(msg.comments.length, msg.repliesCount ?? 0)
+      : (msg.repliesCount ?? 0)
+  if (commentsTotal > 0) {
+    metricParts.push(`Comments: ${commentsTotal.toLocaleString('en-US')}`)
+  }
+  const sig = msg.authorSignature?.replace(/\r?\n/g, ' ').trim()
+    ? `— ${msg.authorSignature.replace(/\r?\n/g, ' ').trim()}`
+    : ''
+  if (metricParts.length > 0 && sig) {
+    return `_${metricParts.join(' · ')}_ ${sig}`
+  }
+  if (metricParts.length > 0) {
+    return `_${metricParts.join(' · ')}_`
+  }
+  return sig
+}
+
+function formatPhoneNumber(phone?: string | null): string | null {
+  const trimmed = phone?.trim()
+  if (!trimmed) return null
+  return trimmed.startsWith('+') ? trimmed : `+${trimmed}`
+}
+
+function renderCommentsMarkdown(
+  comments: ExportedMessage[],
+  parentMsg: ExportedMessage,
+  senders: Record<string, ExportedSender>,
+): string {
+  if (comments.length === 0) return ''
+  const commentById = new Map<number, ExportedMessage>()
+  for (const c of comments) {
+    commentById.set(c.id, c)
+  }
+
+  const blocks: string[] = [`#### Comments (${comments.length})`]
+
+  for (const comment of comments) {
+    const cDay = getMessageDay(comment)
+    const cTime = getMessageTime(comment)
+    if (comment.isService) {
+      const summary =
+        comment.action?.summary ||
+        comment.text ||
+        `Service action (${comment.action?.type ?? 'unknown'})`
+      blocks.push(`> *${cDay} ${cTime}* — *${summary.replace(/\r?\n/g, ' ')}*`)
+      continue
+    }
+
+    const cSender = senders[comment.senderKey]
+    const cHeader = formatSenderHeader(comment, cSender)
+    const editTag = comment.editDate ? ' _(edited)_' : ''
+    const cLines: string[] = [
+      `${cHeader} · \`${cDay} ${cTime}\`${editTag} · \`#${comment.id}\``,
+    ]
+
+    if (comment.replyTo) {
+      const reply = comment.replyTo
+      const quoteTrimmed = reply.quoteText?.trim() ?? ''
+      const isImplicitParentReply =
+        reply.origin === 'same_chat' &&
+        !reply.isQuote &&
+        !quoteTrimmed &&
+        (reply.threadId === null ||
+          reply.messageId === reply.threadId ||
+          reply.messageId === parentMsg.id ||
+          reply.messageId === comment.parentPostId)
+
+      if (!isImplicitParentReply) {
+        const repliedComment =
+          reply.messageId !== null ? commentById.get(reply.messageId) : undefined
+        const targetAuthor =
+          reply.senderName ||
+          (repliedComment
+            ? (senders[repliedComment.senderKey]?.displayName ||
+              repliedComment.senderName)
+            : null)
+
+        let targetLabel = ''
+        if (targetAuthor && reply.messageId !== null) {
+          targetLabel = `**${targetAuthor}** (\`#${reply.messageId}\`)`
+        } else if (targetAuthor) {
+          targetLabel = `**${targetAuthor}**`
+        } else if (reply.messageId !== null) {
+          targetLabel = `\`#${reply.messageId}\``
+        } else if (reply.origin === 'other_chat') {
+          targetLabel = 'another chat'
+        } else if (reply.origin === 'private') {
+          targetLabel = 'a private message'
+        }
+
+        if (targetLabel || quoteTrimmed) {
+          const quotePart = quoteTrimmed
+            ? `: “${quoteTrimmed.replace(/\r?\n/g, ' ').slice(0, 120)}”`
+            : ''
+          const prefix = targetLabel
+            ? `*↩ Replying to ${targetLabel}*`
+            : '*↩ Quote*'
+          cLines.push(`${prefix}${quotePart}`)
+        }
+      }
+    }
+
+    if (comment.text && comment.text.length > 0) {
+      cLines.push('')
+      cLines.push(renderMessageTextMarkdown(comment.text, comment.entities))
+    }
+
+    if (comment.media) {
+      cLines.push('')
+      cLines.push(renderMediaMarkdown(comment.media))
+    }
+
+    if (comment.reactions.length > 0) {
+      cLines.push('')
+      cLines.push(renderReactionsMarkdown(comment.reactions))
+    }
+
+    const cMarkup = renderReplyMarkupMarkdown(comment.replyMarkup)
+    if (cMarkup) {
+      cLines.push('')
+      cLines.push(cMarkup)
+    }
+
+    const indented = cLines
+      .join('\n')
+      .split('\n')
+      .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+      .join('\n')
+    blocks.push(indented)
+  }
+
+  return blocks.join('\n\n')
+}
+
 function buildExcerpt(msg: ExportedMessage): string {
   const singleLine = msg.text.replace(/\s+/g, ' ').trim()
   if (singleLine) {
@@ -797,6 +982,7 @@ function buildExcerpt(msg: ExportedMessage): string {
 function formatSenderHeader(
   msg: ExportedMessage,
   sender: ExportedSender | undefined,
+  opts?: { omitSignature?: boolean },
 ): string {
   const name = sender?.displayName || msg.senderName || 'Unknown'
   const badges: string[] = []
@@ -810,7 +996,7 @@ function formatSenderHeader(
   if (rank) {
     badges.push(`[${rank}]`)
   }
-  if (msg.authorSignature) {
+  if (msg.authorSignature && !opts?.omitSignature) {
     badges.push(`_(sig: ${msg.authorSignature})_`)
   }
   return `**${name}**${badges.length > 0 ? ` ${badges.join(' ')}` : ''}`
@@ -871,11 +1057,15 @@ export async function writeExportMarkdown(
   const messageLookup = new Map<string, ExportedMessage>()
   let ownerCount = 0
   let migratedCount = 0
+  let totalComments = 0
 
   for (const msg of messages) {
     messageLookup.set(`${msg.sourceChatId}:${msg.id}`, msg)
     if (msg.fromSelf) ownerCount += 1
     if (msg.isFromMigratedGroup) migratedCount += 1
+    if (msg.comments && msg.comments.length > 0) {
+      totalComments += msg.comments.length
+    }
     if (msg.topicId !== null) {
       topicCounts.set(msg.topicId, (topicCounts.get(msg.topicId) ?? 0) + 1)
     }
@@ -890,14 +1080,21 @@ export async function writeExportMarkdown(
   })
 
   try {
-    // 1. Group header
+    // 1. Chat header
     const headerLines: string[] = []
-    headerLines.push(`# ${chat.title}`)
+    const displayTitle =
+      chat.title || (chat.kind === 'saved' ? 'Saved Messages' : `Chat ${chat.id}`)
+    headerLines.push(`# ${displayTitle}`)
     headerLines.push('')
 
-    const kindBadge = formatGroupKindBadge(chat.kind)
+    const kindBadge = formatChatKindBadge(chat.kind)
     const metaBadges = [`\`${kindBadge}\``]
     if (chat.isVerified) metaBadges.push('`Verified`')
+    if (chat.isBot && chat.kind !== 'bot') metaBadges.push('`Bot`')
+    if (chat.isSupport) metaBadges.push('`Support`')
+    if (chat.isPremium) metaBadges.push('`Premium`')
+    if (chat.isDeleted) metaBadges.push('`Deleted Account`')
+    if (chat.isBlocked) metaBadges.push('`Blocked`')
     if (chat.isArchived) metaBadges.push('`Archived`')
     if (chat.hasContentProtection) metaBadges.push('`Protected Content`')
 
@@ -910,15 +1107,21 @@ export async function writeExportMarkdown(
           : ''
       headerLines.push(`- **Username:** @${chat.username}${extraText}`)
     }
+    const formattedPhone = formatPhoneNumber(chat.phoneNumber)
+    if (formattedPhone) {
+      headerLines.push(`- **Phone:** ${formattedPhone}`)
+    }
     if (chat.membersCount !== null) {
+      const countLabel =
+        chat.kind === 'channel' ? 'Subscribers' : 'Members'
       headerLines.push(
-        `- **Members:** ${chat.membersCount.toLocaleString('en-US')}`,
+        `- **${countLabel}:** ${chat.membersCount.toLocaleString('en-US')}`,
       )
     }
     headerLines.push(`- **Chat ID:** \`${chat.id}\``)
     headerLines.push(`- **Exported:** ${exportedAt}`)
     const msgNotes: string[] = []
-    if (ownerCount > 0) {
+    if (ownerCount > 0 && chat.kind !== 'saved') {
       msgNotes.push(`${ownerCount.toLocaleString('en-US')} by you`)
     }
     if (migratedCount > 0) {
@@ -929,12 +1132,19 @@ export async function writeExportMarkdown(
     headerLines.push(
       `- **Total Messages:** ${messages.length.toLocaleString('en-US')}${msgNoteSuffix}`,
     )
+    if (totalComments > 0) {
+      headerLines.push(
+        `- **Comments:** ${totalComments.toLocaleString('en-US')}`,
+      )
+    }
     if (chat.linkedChat) {
       const linkedUser = chat.linkedChat.username
         ? ` (@${chat.linkedChat.username})`
         : ''
+      const linkedLabel =
+        chat.kind === 'channel' ? 'Linked discussion' : 'Linked Chat'
       headerLines.push(
-        `- **Linked Chat:** ${chat.linkedChat.title}${linkedUser}`,
+        `- **${linkedLabel}:** ${chat.linkedChat.title}${linkedUser}`,
       )
     }
     if (chat.migratedFrom) {
@@ -1007,6 +1217,14 @@ export async function writeExportMarkdown(
         topics.length > 0 && msg.topicId !== null
           ? ` \`[${topic ? topic.title : `Topic #${msg.topicId}`}]\``
           : ''
+      const savedSourceLabel =
+        msg.savedPeerName?.replace(/\r?\n/g, ' ').trim() ||
+        (msg.savedPeerId !== null && msg.savedPeerId !== undefined
+          ? `Chat ${msg.savedPeerId}`
+          : null)
+      const savedSourceBadge = savedSourceLabel
+        ? ` ${formatInlineCode(`[Saved from: ${savedSourceLabel}]`)}`
+        : ''
 
       if (msg.isService) {
         const summary =
@@ -1015,11 +1233,16 @@ export async function writeExportMarkdown(
           `Service action (${msg.action?.type ?? 'unknown'})`
         const migTag = msg.isFromMigratedGroup ? ' `[Migrated]`' : ''
         buffer.push(
-          `*${time}*${topicBadge}${migTag} — *${summary.replace(/\r?\n/g, ' ')}*\n`,
+          `*${time}*${topicBadge}${savedSourceBadge}${migTag} — *${summary.replace(/\r?\n/g, ' ')}*\n`,
         )
       } else {
+        const isChannelPost = Boolean(
+          msg.isChannelPost ?? chat.kind === 'channel',
+        )
         const sender = senders[msg.senderKey]
-        const senderStr = formatSenderHeader(msg, sender)
+        const senderStr = formatSenderHeader(msg, sender, {
+          omitSignature: isChannelPost,
+        })
         const flags: string[] = []
         if (msg.isPinned) flags.push('📌')
         if (msg.editDate) flags.push('_(edited)_')
@@ -1028,7 +1251,7 @@ export async function writeExportMarkdown(
 
         const msgLines: string[] = []
         msgLines.push(
-          `${senderStr} · \`${time}\`${topicBadge}${flagStr} · \`#${msg.id}\``,
+          `${senderStr} · \`${time}\`${topicBadge}${savedSourceBadge}${flagStr} · \`#${msg.id}\``,
         )
 
         // Forward banner
@@ -1106,6 +1329,28 @@ export async function writeExportMarkdown(
         if (msg.reactions.length > 0) {
           msgLines.push('')
           msgLines.push(renderReactionsMarkdown(msg.reactions))
+        }
+
+        // Inline keyboard / reply markup buttons
+        const replyMarkupMd = renderReplyMarkupMarkdown(msg.replyMarkup)
+        if (replyMarkupMd) {
+          msgLines.push('')
+          msgLines.push(replyMarkupMd)
+        }
+
+        // Channel post metadata footer
+        if (isChannelPost) {
+          const postFooter = renderChannelPostFooterMarkdown(msg)
+          if (postFooter) {
+            msgLines.push('')
+            msgLines.push(postFooter)
+          }
+        }
+
+        // Inline channel comments
+        if (msg.comments && msg.comments.length > 0) {
+          msgLines.push('')
+          msgLines.push(renderCommentsMarkdown(msg.comments, msg, senders))
         }
 
         buffer.push(`${msgLines.join('\n')}\n`)

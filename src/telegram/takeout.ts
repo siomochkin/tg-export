@@ -101,6 +101,7 @@ export async function openTakeoutSession(
 
   const includeFiles = opts.files ?? true
   const initParams: Omit<tl.account.RawInitTakeoutSessionRequest, '_'> = {
+    messageUsers: true,
     messageChats: true,
     messageMegagroups: true,
     messageChannels: true,

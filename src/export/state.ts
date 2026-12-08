@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import {
   EXPORT_SCHEMA_VERSION,
+  type ChatKind,
   type ExportState,
   type FailedMediaRecord,
 } from './schema.js'
@@ -59,15 +60,47 @@ export function sanitizePathSegment(input: string, maxLength = 64): string {
   return cleaned || 'unnamed'
 }
 
+export const CHAT_TYPE_SUBDIRS: Record<ChatKind, string> = {
+  private: 'private',
+  saved: 'saved',
+  bot: 'bots',
+  channel: 'channels',
+  group: 'groups',
+  supergroup: 'groups',
+  forum: 'groups',
+  gigagroup: 'groups',
+  monoforum: 'monoforums',
+}
+
 /**
- * Returns the deterministic output directory path for a Telegram group export.
+ * Returns the output subfolder name for a given Telegram chat kind.
+ */
+export function getChatTypeSubdir(kind: ChatKind): string {
+  return CHAT_TYPE_SUBDIRS[kind]
+}
+
+/**
+ * Returns the deterministic output directory path for a Telegram chat export.
+ *
+ * When `group.kind` is provided and `opts?.organizeByType !== false`, the chat folder
+ * is placed under its chat-type subfolder (e.g. `groups/`, `channels/`, `private/`).
+ * Omitting `group.kind` or setting `opts.organizeByType = false` uses a flat layout
+ * directly under `outRoot`.
  */
 export function getGroupOutputDir(
   outRoot: string,
-  group: { id: number; title: string },
+  group: { id: number; title: string; kind?: ChatKind },
+  opts?: { organizeByType?: boolean },
 ): string {
-  return path.join(path.resolve(outRoot), `${sanitizePathSegment(group.title, 48)}_${group.id}`)
+  const resolvedRoot = path.resolve(outRoot)
+  const leaf = `${sanitizePathSegment(group.title, 48)}_${group.id}`
+  if (group.kind !== undefined && opts?.organizeByType !== false) {
+    return path.join(resolvedRoot, getChatTypeSubdir(group.kind), leaf)
+  }
+  return path.join(resolvedRoot, leaf)
 }
+
+export const getChatOutputDir = getGroupOutputDir
 
 /**
  * Creates a fresh checkpoint state object for a group export.

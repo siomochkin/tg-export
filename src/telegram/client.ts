@@ -1,6 +1,7 @@
 import { TelegramClient } from '@mtcute/node'
 import type { TelegramCredentials } from '../config/credentials.js'
 import { ensureSecureDir, getProfilePaths, secureSessionFiles } from '../config/paths.js'
+import { EXPORTER_VERSION } from '../export/schema.js'
 
 export interface CreateClientOptions {
   credentials: TelegramCredentials
@@ -27,7 +28,7 @@ export async function createTelegramClient(
     logLevel: opts.logLevel ?? 0,
     initConnectionOptions: {
       deviceModel: 'telegram-exporter CLI',
-      appVersion: '1.0.0',
+      appVersion: EXPORTER_VERSION,
     },
   })
 

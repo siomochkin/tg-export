@@ -1,10 +1,17 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { FileDownloadLocation, TelegramClient, User } from '@mtcute/node'
+import type {
+  FileDownloadLocation,
+  Message,
+  TelegramClient,
+  User,
+} from '@mtcute/node'
 import {
   EXPORT_SCHEMA_VERSION,
   EXPORTER_VERSION,
-  type DiscoveredGroup,
+  isGroupChatKind,
+  type ChannelCommentsMode,
+  type DiscoveredChat,
   type ExportFormat,
   type ExportManifest,
   type ExportOptions,
@@ -39,10 +46,11 @@ import {
 } from './writers/index.js'
 import {
   fetchForumTopics,
-  fetchFullGroupDetails,
+  fetchFullChatDetails,
   fetchGroupMembers,
 } from '../telegram/groups.js'
 import {
+  iterChannelPostCommentsSafe,
   iterChatHistorySafe,
   iterGroupWithMigratedHistory,
 } from '../telegram/history.js'
@@ -62,14 +70,31 @@ export interface ExportGroupResult {
   interrupted: boolean
 }
 
+export type ExportChatResult = ExportGroupResult
+
 export interface ExportGroupsCallbacks {
   onProgress?: (event: ExportProgressEvent) => void
   abortSignal?: AbortSignal
 }
 
+export type ExportChatsCallbacks = ExportGroupsCallbacks
+
 interface PendingAvatar {
   location: FileDownloadLocation
   uniqueId: string | null
+}
+
+interface PendingBatchItem {
+  bundle: SerializedMessageBundle
+  rawMessage: Message
+}
+
+function safeGet<T>(fn: () => T, fallback: T): T {
+  try {
+    return fn()
+  } catch {
+    return fallback
+  }
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -80,7 +105,48 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   return false
 }
 
-function fallbackChatFromDiscovered(group: DiscoveredGroup): ExportedChat {
+function postHasComments(rawMsg: Message, exportedMsg: ExportedMessage): boolean {
+  const replies = safeGet(() => rawMsg.replies ?? null, null)
+  if (replies) {
+    if (replies.hasComments && replies.count > 0) {
+      return true
+    }
+    if (replies.hasComments === false) {
+      return false
+    }
+  }
+  return (exportedMsg.repliesCount ?? 0) > 0
+}
+
+function buildLinkedDiscussionTarget(
+  channel: ExportedChat,
+  linked: NonNullable<ExportedChat['linkedChat']>,
+): DiscoveredChat {
+  return {
+    id: linked.id,
+    title: linked.title || `${channel.title} Discussion`,
+    username: linked.username ?? null,
+    kind: 'supergroup',
+    isForum: false,
+    isArchived: false,
+    isPinned: false,
+    isCreator: false,
+    isAdmin: false,
+    isMember: false,
+    hasContentProtection: false,
+    membersCount: null,
+    unreadCount: 0,
+    lastMessageDate: null,
+    linkedChatId: channel.id,
+    linkedChatTitle: channel.title,
+    migratedFromChatId: null,
+    migratedToChatId: null,
+    hasPhoto: false,
+    isResolvedOutsideDialogs: true,
+  }
+}
+
+function fallbackChatFromDiscovered(group: DiscoveredChat): ExportedChat {
   return {
     id: group.id,
     title: group.title,
@@ -89,7 +155,7 @@ function fallbackChatFromDiscovered(group: DiscoveredGroup): ExportedChat {
     kind: group.kind,
     isForum: group.isForum,
     isArchived: group.isArchived,
-    isVerified: false,
+    isVerified: Boolean(group.isVerified),
     isCreator: group.isCreator,
     isAdmin: group.isAdmin,
     hasContentProtection: group.hasContentProtection,
@@ -109,6 +175,10 @@ function fallbackChatFromDiscovered(group: DiscoveredGroup): ExportedChat {
         }
       : null,
     avatarPath: null,
+    ...(group.phoneNumber !== undefined ? { phoneNumber: group.phoneNumber } : {}),
+    ...(group.isBot !== undefined ? { isBot: group.isBot } : {}),
+    ...(group.isDeleted !== undefined ? { isDeleted: group.isDeleted } : {}),
+    ...(group.isSupport !== undefined ? { isSupport: group.isSupport } : {}),
   }
 }
 
@@ -194,6 +264,7 @@ function computeExportStats(params: {
   let migratedMessages = 0
   let serviceMessages = 0
   let ownerMessages = 0
+  let commentsCount = 0
   let mediaTotal = 0
   let mediaDownloaded = 0
   let mediaSkipped = 0
@@ -202,24 +273,35 @@ function computeExportStats(params: {
   const uniqueSenderKeys = new Set<string>()
   const uniqueDownloadedPaths = new Set<string>()
 
+  const countMedia = (media: ExportedMessage['media']): void => {
+    if (!media || !media.downloadable) return
+    mediaTotal++
+    if (media.downloadStatus === 'downloaded') {
+      mediaDownloaded++
+      if (media.localPath) {
+        downloadedWithPath++
+        uniqueDownloadedPaths.add(media.localPath)
+      }
+    } else if (media.downloadStatus === 'skipped') {
+      mediaSkipped++
+    } else if (media.downloadStatus === 'failed') {
+      mediaFailed++
+    }
+  }
+
   for (const msg of messages) {
     if (msg.isFromMigratedGroup) migratedMessages++
     if (msg.isService) serviceMessages++
     if (msg.fromSelf) ownerMessages++
     if (msg.senderKey) uniqueSenderKeys.add(msg.senderKey)
 
-    if (msg.media && msg.media.downloadable) {
-      mediaTotal++
-      if (msg.media.downloadStatus === 'downloaded') {
-        mediaDownloaded++
-        if (msg.media.localPath) {
-          downloadedWithPath++
-          uniqueDownloadedPaths.add(msg.media.localPath)
-        }
-      } else if (msg.media.downloadStatus === 'skipped') {
-        mediaSkipped++
-      } else if (msg.media.downloadStatus === 'failed') {
-        mediaFailed++
+    countMedia(msg.media)
+
+    if (msg.comments && msg.comments.length > 0) {
+      commentsCount += msg.comments.length
+      for (const comment of msg.comments) {
+        if (comment.senderKey) uniqueSenderKeys.add(comment.senderKey)
+        countMedia(comment.media)
       }
     }
   }
@@ -227,17 +309,19 @@ function computeExportStats(params: {
   const dedupAcrossArchive = Math.max(0, downloadedWithPath - uniqueDownloadedPaths.size)
   const mediaDeduplicated = Math.max(mediaRunStats.deduplicated, dedupAcrossArchive)
 
-  let knownAvatars = chat.avatarPath ? 1 : 0
+  const uniqueAvatarPaths = new Set<string>()
+  if (chat.avatarPath) uniqueAvatarPaths.add(chat.avatarPath)
   for (const sender of Object.values(senders)) {
-    if (sender.avatarPath) knownAvatars++
+    if (sender.avatarPath) uniqueAvatarPaths.add(sender.avatarPath)
   }
-  const avatarsDownloaded = Math.max(mediaRunStats.avatarsDownloaded, knownAvatars)
+  const avatarsDownloaded = Math.max(mediaRunStats.avatarsDownloaded, uniqueAvatarPaths.size)
 
   return {
     totalMessages: messages.length,
     migratedMessages,
     serviceMessages,
     ownerMessages,
+    commentsCount,
     uniqueSenders: uniqueSenderKeys.size,
     topicsCount: topics.length,
     mediaTotal,
@@ -254,7 +338,7 @@ function computeExportStats(params: {
 export async function exportGroups(
   client: TelegramClient,
   self: User,
-  groups: DiscoveredGroup[],
+  groups: DiscoveredChat[],
   options: ExportOptions,
   callbacks: ExportGroupsCallbacks = {},
 ): Promise<ExportGroupResult[]> {
@@ -267,6 +351,11 @@ export async function exportGroups(
   if (groups.length === 0) {
     return results
   }
+
+  const organizeByType = options.organizeByType ?? true
+  const channelCommentsMode: ChannelCommentsMode = options.channelComments ?? 'none'
+  const queue: DiscoveredChat[] = [...groups]
+  const queuedIds = new Set<number>(queue.map((g) => g.id))
 
   const takeout = await openTakeoutSession(client, {
     enabled: options.useTakeout,
@@ -281,22 +370,22 @@ export async function exportGroups(
   let fatalError = false
 
   try {
-    for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+    for (let groupIndex = 0; groupIndex < queue.length; groupIndex++) {
       if (abortSignal?.aborted) {
         anyInterrupted = true
         break
       }
 
-      const group = groups[groupIndex]!
+      const group = queue[groupIndex]!
       const startedAtMs = Date.now()
       const exportedAt = new Date().toISOString()
-      const groupDir = getGroupOutputDir(options.outDir, group)
+      const groupDir = getGroupOutputDir(options.outDir, group, { organizeByType })
       await fs.mkdir(groupDir, { recursive: true })
 
       emit({
         type: 'group_start',
         groupIndex,
-        groupTotal: groups.length,
+        groupTotal: queue.length,
         group,
         outputDir: groupDir,
       })
@@ -330,6 +419,17 @@ export async function exportGroups(
 
       const senderAvatarLocations = new Map<string, PendingAvatar>()
 
+      const registerSenderAvatar = (
+        senderKey: string,
+        location: FileDownloadLocation,
+        uniqueId: string | null,
+        preferOverride = false,
+      ): void => {
+        if (preferOverride || !senderAvatarLocations.has(senderKey)) {
+          senderAvatarLocations.set(senderKey, { location, uniqueId })
+        }
+      }
+
       const mergeSender = (incoming: ExportedSender): void => {
         const merged = mergeSenderRecords(sendersMap.get(incoming.key), incoming)
         sendersMap.set(merged.key, merged)
@@ -340,10 +440,11 @@ export async function exportGroups(
       selfSerialized.sender.isSelf = true
       mergeSender(selfSerialized.sender)
       if (selfSerialized.avatar) {
-        senderAvatarLocations.set(selfSerialized.avatar.senderKey, {
-          location: selfSerialized.avatar.location,
-          uniqueId: selfSerialized.avatar.uniqueId,
-        })
+        registerSenderAvatar(
+          selfSerialized.avatar.senderKey,
+          selfSerialized.avatar.location,
+          selfSerialized.avatar.uniqueId,
+        )
       }
 
       let chat: ExportedChat = fallbackChatFromDiscovered(group)
@@ -352,8 +453,8 @@ export async function exportGroups(
       let topics: ExportedTopic[] = []
       let interrupted = false
 
-      // Preserve prior chat avatarPath across incremental runs
-      if (!options.fullReexport) {
+      // Preserve prior chat avatarPath across incremental runs (except Saved Messages, which uses the bookmark icon)
+      if (!options.fullReexport && group.kind !== 'saved') {
         const previousChat = await readJsonIfExists<ExportedChat>(chatPath)
         if (previousChat?.avatarPath) {
           chat.avatarPath = previousChat.avatarPath
@@ -364,17 +465,31 @@ export async function exportGroups(
       if (!abortSignal?.aborted) {
         emit({ type: 'phase', chatId: group.id, phase: 'metadata', detail: group.title })
         try {
-          const details = await fetchFullGroupDetails(activeClient, group, {
+          const details = await fetchFullChatDetails(activeClient, group, {
+            selfId: self.id,
             onFloodWait,
             abortSignal,
           })
           const priorAvatarPath = chat.avatarPath
           chat = details.chat
-          if (!chat.avatarPath && priorAvatarPath) {
+          if (chat.kind === 'saved') {
+            chat.avatarPath = null
+          } else if (!chat.avatarPath && priorAvatarPath) {
             chat.avatarPath = priorAvatarPath
           }
           chatAvatarLocation = details.avatarLocation
           chatAvatarUniqueId = details.avatarUniqueId
+          if (details.peerSender) {
+            mergeSender(details.peerSender)
+            if (details.avatarLocation) {
+              registerSenderAvatar(
+                details.peerSender.key,
+                details.avatarLocation,
+                details.avatarUniqueId,
+                true,
+              )
+            }
+          }
           if (chat.migratedFrom && state.migratedGroupId === null) {
             state.migratedGroupId = chat.migratedFrom.chatId
           }
@@ -390,6 +505,18 @@ export async function exportGroups(
         }
       } else {
         interrupted = true
+      }
+
+      // Dynamically enqueue linked discussion group when exporting channel comments separately
+      if (
+        !interrupted &&
+        chat.kind === 'channel' &&
+        (channelCommentsMode === 'separate' || channelCommentsMode === 'both') &&
+        chat.linkedChat &&
+        !queuedIds.has(chat.linkedChat.id)
+      ) {
+        queuedIds.add(chat.linkedChat.id)
+        queue.push(buildLinkedDiscussionTarget(chat, chat.linkedChat))
       }
 
       // 5. Topics phase (forums)
@@ -431,8 +558,12 @@ export async function exportGroups(
         }
       }
 
-      // 6. Members phase
-      if (!interrupted) {
+      // 6. Members phase (groups & admin/creator channels only)
+      const shouldFetchMembers =
+        isGroupChatKind(chat.kind) ||
+        (chat.kind === 'channel' && (chat.isAdmin || chat.isCreator))
+
+      if (!interrupted && shouldFetchMembers) {
         emit({ type: 'phase', chatId: group.id, phase: 'members' })
         try {
           const memberEntries = await fetchGroupMembers(activeClient, group.id, self.id, {
@@ -443,10 +574,11 @@ export async function exportGroups(
           for (const entry of memberEntries) {
             mergeSender(entry.sender)
             if (entry.avatarLocation) {
-              senderAvatarLocations.set(entry.sender.key, {
-                location: entry.avatarLocation,
-                uniqueId: entry.avatarUniqueId,
-              })
+              registerSenderAvatar(
+                entry.sender.key,
+                entry.avatarLocation,
+                entry.avatarUniqueId,
+              )
             }
           }
           if (abortSignal?.aborted) {
@@ -507,6 +639,18 @@ export async function exportGroups(
                 delete msg.media.downloadError
                 patched = true
               }
+              if (msg.comments && msg.comments.length > 0) {
+                for (const comment of msg.comments) {
+                  const commentKey = `${comment.sourceChatId}:${comment.id}`
+                  const commentNewPath = retryResult.updatedPaths.get(commentKey)
+                  if (commentNewPath && comment.media) {
+                    comment.media.localPath = commentNewPath
+                    comment.media.downloadStatus = 'downloaded'
+                    delete comment.media.downloadError
+                    patched = true
+                  }
+                }
+              }
             }
             if (patched) {
               await rewriteCanonicalJsonl(jsonlPath, existingMessages)
@@ -531,8 +675,12 @@ export async function exportGroups(
       let migratedCount = 0
       let currentDate: string | undefined
 
+      const shouldFetchInlineComments =
+        chat.kind === 'channel' &&
+        (channelCommentsMode === 'inline' || channelCommentsMode === 'both')
+
       const flushBatch = async (
-        batch: SerializedMessageBundle[],
+        batch: PendingBatchItem[],
         batchOpts?: {
           deferNewestCursor?: boolean
           onDeferredNewest?: (msgId: number) => void
@@ -542,7 +690,7 @@ export async function exportGroups(
 
         if (options.downloadMedia) {
           const mediaRequests: MediaDownloadRequest[] = []
-          for (const bundle of batch) {
+          for (const { bundle } of batch) {
             if (!bundle.mediaDownload) continue
             mediaRequests.push({
               chatId: group.id,
@@ -566,7 +714,7 @@ export async function exportGroups(
               return false
             }
 
-            for (const bundle of batch) {
+            for (const { bundle } of batch) {
               if (!bundle.mediaDownload || !bundle.message.media) continue
               const key = `${bundle.mediaDownload.sourceChatId}:${bundle.mediaDownload.messageId}`
               const res = downloadResults.get(key)
@@ -582,7 +730,7 @@ export async function exportGroups(
             }
           }
         } else {
-          for (const bundle of batch) {
+          for (const { bundle } of batch) {
             if (bundle.message.media && bundle.message.media.downloadable) {
               bundle.message.media.downloadStatus = 'skipped'
               bundle.message.media.localPath = null
@@ -595,11 +743,159 @@ export async function exportGroups(
           return false
         }
 
+        // Fetch inline channel comments (and comment media) before appending posts to messages.jsonl
+        if (shouldFetchInlineComments) {
+          let lastCommentPhaseEmitAt = 0
+          for (const { bundle, rawMessage } of batch) {
+            if (bundle.message.isFromMigratedGroup) continue
+            if (!postHasComments(rawMessage, bundle.message)) continue
+
+            if (abortSignal?.aborted) {
+              await saveExportState(groupDir, state)
+              return false
+            }
+
+            const now = Date.now()
+            if (lastCommentPhaseEmitAt === 0 || now - lastCommentPhaseEmitAt >= 250) {
+              lastCommentPhaseEmitAt = now
+              emit({
+                type: 'phase',
+                chatId: group.id,
+                phase: 'comments',
+                detail: `Post #${bundle.message.id}`,
+              })
+            }
+
+            const postDiscussionId = safeGet(
+              () => rawMessage.replies?.discussion ?? null,
+              null,
+            )
+
+            const commentBundles: SerializedMessageBundle[] = []
+            for await (const commentMsg of iterChannelPostCommentsSafe(
+              activeClient,
+              group.id,
+              bundle.message.id,
+              {
+                abortSignal,
+                onFloodWait,
+                onWarning,
+              },
+            )) {
+              if (abortSignal?.aborted) {
+                await saveExportState(groupDir, state)
+                return false
+              }
+
+              const commentSourceChatId =
+                safeGet(() => commentMsg.chat?.id ?? null, null) ??
+                postDiscussionId ??
+                chat.linkedChat?.id ??
+                group.id
+
+              const commentBundle = serializeMessage(commentMsg, {
+                chatId: group.id,
+                sourceChatId: commentSourceChatId,
+                isFromMigratedGroup: false,
+                selfId: self.id,
+                isForum: false,
+                chatKind: 'supergroup',
+                isComment: true,
+                parentPostId: bundle.message.id,
+              })
+
+              for (const sender of commentBundle.senders) {
+                mergeSender(sender)
+              }
+              for (const av of commentBundle.avatars) {
+                registerSenderAvatar(av.senderKey, av.location, av.uniqueId)
+              }
+
+              commentBundles.push(commentBundle)
+            }
+
+            if (abortSignal?.aborted) {
+              await saveExportState(groupDir, state)
+              return false
+            }
+
+            if (commentBundles.length > 0) {
+              if (options.downloadMedia) {
+                const commentMediaRequests: MediaDownloadRequest[] = []
+                for (const cb of commentBundles) {
+                  if (!cb.mediaDownload) continue
+                  commentMediaRequests.push({
+                    chatId: group.id,
+                    sourceChatId: cb.mediaDownload.sourceChatId,
+                    messageId: cb.mediaDownload.messageId,
+                    isFromMigratedGroup: false,
+                    isComment: true,
+                    category: cb.mediaDownload.category,
+                    location: cb.mediaDownload.location,
+                    fileUniqueId: cb.mediaDownload.fileUniqueId,
+                    fileName: cb.mediaDownload.fileName,
+                    mimeType: cb.mediaDownload.mimeType,
+                    fileSize: cb.mediaDownload.fileSize,
+                  })
+                }
+
+                if (commentMediaRequests.length > 0) {
+                  const commentDownloadResults =
+                    await mediaManager.downloadMediaBatch(commentMediaRequests)
+                  if (abortSignal?.aborted) {
+                    await saveExportState(groupDir, state)
+                    return false
+                  }
+
+                  for (const cb of commentBundles) {
+                    if (!cb.mediaDownload || !cb.message.media) continue
+                    const key = `${cb.mediaDownload.sourceChatId}:${cb.mediaDownload.messageId}`
+                    const res = commentDownloadResults.get(key)
+                    if (res) {
+                      cb.message.media.downloadStatus = res.status
+                      cb.message.media.localPath = res.localPath
+                      if (res.error) {
+                        cb.message.media.downloadError = res.error
+                      } else {
+                        delete cb.message.media.downloadError
+                      }
+                    }
+                  }
+                }
+              } else {
+                for (const cb of commentBundles) {
+                  if (cb.message.media && cb.message.media.downloadable) {
+                    cb.message.media.downloadStatus = 'skipped'
+                    cb.message.media.localPath = null
+                  }
+                }
+              }
+
+              const dedupedComments = new Map<string, ExportedMessage>()
+              for (const cb of commentBundles) {
+                dedupedComments.set(`${cb.message.sourceChatId}:${cb.message.id}`, cb.message)
+              }
+              const sortedComments = Array.from(dedupedComments.values()).sort((a, b) => {
+                if (a.dateUnix !== b.dateUnix) return a.dateUnix - b.dateUnix
+                if (a.id !== b.id) return a.id - b.id
+                return a.sourceChatId - b.sourceChatId
+              })
+
+              bundle.message.comments = sortedComments
+            }
+          }
+        }
+
+        if (abortSignal?.aborted) {
+          await saveExportState(groupDir, state)
+          return false
+        }
+
         await appendMessagesJsonl(
           jsonlPath,
-          batch.map((b) => b.message),
+          batch.map((b) => b.bundle.message),
         )
-        for (const bundle of batch) {
+        for (const { bundle } of batch) {
           if (!bundle.message.isFromMigratedGroup && batchOpts?.deferNewestCursor) {
             if (
               state.oldestExportedMsgId === null ||
@@ -650,7 +946,7 @@ export async function exportGroups(
           }
         }
 
-        let batch: SerializedMessageBundle[] = []
+        let batch: PendingBatchItem[] = []
         try {
           for await (const item of stream) {
             if (abortSignal?.aborted) {
@@ -665,19 +961,17 @@ export async function exportGroups(
               isFromMigratedGroup: item.isFromMigratedGroup,
               selfId: self.id,
               isForum: chat.isForum,
+              chatKind: chat.kind,
             })
 
             for (const sender of bundle.senders) {
               mergeSender(sender)
             }
             for (const av of bundle.avatars) {
-              senderAvatarLocations.set(av.senderKey, {
-                location: av.location,
-                uniqueId: av.uniqueId,
-              })
+              registerSenderAvatar(av.senderKey, av.location, av.uniqueId)
             }
 
-            batch.push(bundle)
+            batch.push({ bundle, rawMessage: item.message })
             fetchedCount++
             if (item.isFromMigratedGroup) migratedCount++
             currentDate = bundle.message.date
@@ -892,7 +1186,20 @@ export async function exportGroups(
       if (!interrupted && options.downloadAvatars) {
         emit({ type: 'phase', chatId: group.id, phase: 'avatars' })
         try {
-          if (chatAvatarLocation && !abortSignal?.aborted) {
+          const peerSenderKey =
+            chat.kind === 'private' || chat.kind === 'bot' ? `user:${chat.id}` : null
+
+          if (chat.kind === 'saved') {
+            // Keep Saved Messages chat.avatarPath null so the bookmark icon renders;
+            // self's avatar is still downloaded once below via senderAvatarLocations.
+            chat.avatarPath = null
+          } else if (peerSenderKey) {
+            // Avoid downloading the DM/bot peer's avatar twice: download once via
+            // senderAvatarLocations and share the resulting localPath with chat.avatarPath.
+            if (chatAvatarLocation && !senderAvatarLocations.has(peerSenderKey)) {
+              registerSenderAvatar(peerSenderKey, chatAvatarLocation, chatAvatarUniqueId, true)
+            }
+          } else if (chatAvatarLocation && !abortSignal?.aborted) {
             const chatAvatarResult = await mediaManager.downloadAvatar({
               kind: 'chat',
               key: String(group.id),
@@ -904,6 +1211,7 @@ export async function exportGroups(
             }
           }
 
+          let downloadedPeerAvatarPath: string | null = null
           const avatarEntries = Array.from(senderAvatarLocations.entries())
           await runWithConcurrency(
             avatarEntries,
@@ -921,9 +1229,20 @@ export async function exportGroups(
                 if (senderRecord) {
                   senderRecord.avatarPath = res.localPath
                 }
+                if (peerSenderKey && senderKey === peerSenderKey) {
+                  downloadedPeerAvatarPath = res.localPath
+                }
               }
             },
           )
+
+          if (peerSenderKey) {
+            const resolvedPeerAvatar =
+              downloadedPeerAvatarPath ?? sendersMap.get(peerSenderKey)?.avatarPath ?? null
+            if (resolvedPeerAvatar) {
+              chat.avatarPath = resolvedPeerAvatar
+            }
+          }
 
           if (abortSignal?.aborted) {
             interrupted = true
@@ -934,6 +1253,16 @@ export async function exportGroups(
           } else {
             throw err
           }
+        }
+      } else if (chat.kind === 'saved') {
+        chat.avatarPath = null
+      } else if (
+        (chat.kind === 'private' || chat.kind === 'bot') &&
+        !chat.avatarPath
+      ) {
+        const existingPeerAvatar = sendersMap.get(`user:${chat.id}`)?.avatarPath ?? null
+        if (existingPeerAvatar) {
+          chat.avatarPath = existingPeerAvatar
         }
       }
 
@@ -976,6 +1305,8 @@ export async function exportGroups(
           toDate: options.toDate ? options.toDate.toISOString() : null,
           includeMigrated: options.includeMigrated,
           useTakeout: options.useTakeout,
+          organizeByType,
+          channelComments: channelCommentsMode,
         },
         stats,
         failedMediaCount: state.failedMedia.length,
@@ -1006,7 +1337,7 @@ export async function exportGroups(
       emit({
         type: 'group_complete',
         groupIndex,
-        groupTotal: groups.length,
+        groupTotal: queue.length,
         chat,
         outputDir: groupDir,
         stats,
@@ -1040,6 +1371,8 @@ export async function exportGroups(
   return results
 }
 
+export const exportChats = exportGroups
+
 export async function renderExistingExport(
   groupDir: string,
   formats: ExportFormat[],
@@ -1054,7 +1387,7 @@ export async function renderExistingExport(
   const chat = await readJsonIfExists<ExportedChat>(chatPath)
   if (!chat) {
     throw new Error(
-      `Could not read chat.json in "${resolvedDir}". Make sure this path points to an exported group folder.`,
+      `Could not read chat.json in "${resolvedDir}". Make sure this path points to an exported chat folder.`,
     )
   }
 
@@ -1062,7 +1395,7 @@ export async function renderExistingExport(
     await fs.access(jsonlPath)
   } catch {
     throw new Error(
-      `Could not find messages.jsonl in "${resolvedDir}". Make sure this path points to an exported group folder.`,
+      `Could not find messages.jsonl in "${resolvedDir}". Make sure this path points to an exported chat folder.`,
     )
   }
 

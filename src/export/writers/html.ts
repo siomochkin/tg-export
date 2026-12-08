@@ -3,14 +3,15 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type {
+  ChatKind,
   ExportedChat,
   ExportedEntity,
   ExportedMedia,
   ExportedMessage,
   ExportedReaction,
+  ExportedReplyMarkup,
   ExportedSender,
   ExportedTopic,
-  GroupKind,
 } from '../schema.js'
 import type { ExportWriterPayload } from './json.js'
 import { deduplicateAndSortMessages } from './jsonl.js'
@@ -167,16 +168,26 @@ function getInitials(name: string): string {
   return `${firstChar}${lastChar}`.toUpperCase()
 }
 
-function formatGroupKind(kind: GroupKind): string {
+function formatChatKind(kind: ChatKind): string {
   switch (kind) {
-    case 'forum':
-      return 'Forum'
-    case 'supergroup':
-      return 'Supergroup'
-    case 'gigagroup':
-      return 'Gigagroup'
+    case 'private':
+      return 'Private'
+    case 'saved':
+      return 'Saved Messages'
+    case 'bot':
+      return 'Bot'
+    case 'channel':
+      return 'Channel'
+    case 'monoforum':
+      return 'Channel DM'
     case 'group':
       return 'Group'
+    case 'supergroup':
+      return 'Supergroup'
+    case 'forum':
+      return 'Forum'
+    case 'gigagroup':
+      return 'Gigagroup'
   }
 }
 
@@ -899,6 +910,208 @@ function renderReactionsHtml(reactions: ExportedReaction[]): string {
   return `<div class="reactions-row">${badges}</div>`
 }
 
+function renderReplyMarkupHtml(markup?: ExportedReplyMarkup | null): string {
+  if (!markup || !Array.isArray(markup.rows) || markup.rows.length === 0) {
+    return ''
+  }
+  const rowsHtml: string[] = []
+  for (const row of markup.rows) {
+    if (!Array.isArray(row) || row.length === 0) continue
+    const btnsHtml = row
+      .map((btn) => {
+        const label = (btn.text || btn.type || 'Button')
+          .replace(/\r?\n/g, ' ')
+          .trim() || 'Button'
+        const safeUrl = sanitizeHref(btn.url)
+        if (safeUrl) {
+          return `<a class="markup-btn markup-btn-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(safeUrl)}">${escapeHtml(label)}<span class="markup-btn-ext" aria-hidden="true">↗</span></a>`
+        }
+        const titleAttr = btn.type ? ` title="${escapeHtml(btn.type)}"` : ''
+        return `<span class="markup-btn"${titleAttr}>${escapeHtml(label)}</span>`
+      })
+      .join('')
+    if (btnsHtml) {
+      rowsHtml.push(`<div class="reply-markup-row">${btnsHtml}</div>`)
+    }
+  }
+  if (rowsHtml.length === 0) return ''
+  return `<div class="reply-markup" data-markup-kind="${escapeHtml(markup.kind)}">${rowsHtml.join('')}</div>`
+}
+
+function collectMarkupSearchText(markup?: ExportedReplyMarkup | null): string {
+  if (!markup || !Array.isArray(markup.rows) || markup.rows.length === 0) {
+    return ''
+  }
+  const parts: string[] = []
+  for (const row of markup.rows) {
+    if (!Array.isArray(row)) continue
+    for (const btn of row) {
+      if (btn.text) parts.push(btn.text)
+    }
+  }
+  return parts.join(' ')
+}
+
+function collectCommentsSearchText(
+  comments: ExportedMessage[] | undefined,
+  senders: Record<string, ExportedSender>,
+): string {
+  if (!comments || comments.length === 0) return ''
+  const parts: string[] = []
+  for (const c of comments) {
+    const s = senders[c.senderKey]
+    const sName = s?.displayName || c.senderName || ''
+    if (sName) parts.push(sName)
+    if (s?.username) parts.push(`@${s.username}`)
+    if (c.text) parts.push(c.text)
+    if (c.action?.summary) parts.push(c.action.summary)
+    if (c.media?.fileName) parts.push(c.media.fileName)
+    if (c.media?.poll?.question) parts.push(c.media.poll.question)
+    if (c.media?.webpage?.title) parts.push(c.media.webpage.title)
+    if (c.media?.location?.title) parts.push(c.media.location.title)
+    const markupText = collectMarkupSearchText(c.replyMarkup)
+    if (markupText) parts.push(markupText)
+  }
+  return parts.filter(Boolean).join(' ').toLowerCase()
+}
+
+function formatPhoneNumber(phone?: string | null): string | null {
+  const trimmed = phone?.trim()
+  if (!trimmed) return null
+  return trimmed.startsWith('+') ? trimmed : `+${trimmed}`
+}
+
+function renderSavedMessagesAvatarHtml(sizeClass: string): string {
+  return `<div class="avatar ${sizeClass} avatar-saved" aria-hidden="true" title="Saved Messages"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg></div>`
+}
+
+function renderCommentsThreadHtml(
+  comments: ExportedMessage[] | undefined,
+  parentMsg: ExportedMessage,
+  senders: Record<string, ExportedSender>,
+  photoIndexMap: Map<string, number>,
+  commentsSearchText: string,
+): string {
+  if (!comments || comments.length === 0) return ''
+  const commentById = new Map<number, ExportedMessage>()
+  for (const c of comments) {
+    commentById.set(c.id, c)
+  }
+
+  const count = comments.length
+  const summaryLabel = `${count.toLocaleString('en-US')} ${count === 1 ? 'comment' : 'comments'}`
+
+  const itemsHtml = comments
+    .map((c) => {
+      const cDomId = `comment-${parentMsg.sourceChatId}-${parentMsg.id}-${c.sourceChatId}-${c.id}`
+      const cIso = extractIsoDate(c)
+      const cDay = cIso.slice(0, 10)
+      const cTime = getMessageTimeShort(c)
+      const cSender = senders[c.senderKey]
+      const cName = cSender?.displayName || c.senderName || 'Unknown'
+      const cIsSelf = Boolean(c.fromSelf || cSender?.isSelf)
+
+      if (c.isService) {
+        const sum =
+          c.action?.summary ||
+          c.text ||
+          `Service action (${c.action?.type ?? 'event'})`
+        return `<div class="comment-item comment-service" id="${escapeHtml(cDomId)}"><div class="comment-body"><span class="comment-service-text">${escapeHtml(sum)}</span></div><time class="comment-time" datetime="${escapeHtml(cIso)}" title="${escapeHtml(cIso)}">${escapeHtml(cDay)} ${escapeHtml(cTime)}</time></div>`
+      }
+
+      const avatarHtml = renderAvatarHtml(
+        cSender?.avatarPath ?? null,
+        cName,
+        c.senderKey,
+        'avatar-sm',
+      )
+      const nameColor = cIsSelf ? '' : ` style="color:${hashColor(c.senderKey)}"`
+      const selfBadge = cIsSelf ? '<span class="self-badge">You</span>' : ''
+      const userHtml = cSender?.username
+        ? `<span class="sender-username">@${escapeHtml(cSender.username)}</span>`
+        : ''
+      const roleLabel =
+        c.fromRank ??
+        cSender?.memberTitle ??
+        (cSender?.isBot
+          ? 'Bot'
+          : cSender?.memberStatus === 'creator'
+            ? 'Owner'
+            : cSender?.memberStatus === 'admin'
+              ? 'Admin'
+              : null)
+      const roleHtml = roleLabel
+        ? `<span class="role-pill">${escapeHtml(roleLabel)}</span>`
+        : ''
+      const editedHtml = c.editDate
+        ? `<span class="msg-edited" title="Edited ${escapeHtml(c.editDate)}">edited</span>`
+        : ''
+
+      let replyNoteHtml = ''
+      if (c.replyTo) {
+        const reply = c.replyTo
+        const quoteTrimmed = reply.quoteText?.trim() ?? ''
+        const isImplicitParentReply =
+          reply.origin === 'same_chat' &&
+          !reply.isQuote &&
+          !quoteTrimmed &&
+          (reply.threadId === null ||
+            reply.messageId === reply.threadId ||
+            reply.messageId === parentMsg.id ||
+            reply.messageId === c.parentPostId)
+
+        if (!isImplicitParentReply) {
+          const repliedComment =
+            reply.messageId !== null
+              ? commentById.get(reply.messageId)
+              : undefined
+          const targetAuthor =
+            reply.senderName ||
+            (repliedComment
+              ? (senders[repliedComment.senderKey]?.displayName ||
+                repliedComment.senderName)
+              : null)
+
+          let targetLabel = ''
+          if (targetAuthor && reply.messageId !== null) {
+            targetLabel = `${targetAuthor} (#${reply.messageId})`
+          } else if (targetAuthor) {
+            targetLabel = targetAuthor
+          } else if (reply.messageId !== null) {
+            targetLabel = `#${reply.messageId}`
+          } else if (reply.origin === 'other_chat') {
+            targetLabel = 'Another chat'
+          } else if (reply.origin === 'private') {
+            targetLabel = 'Private message'
+          }
+
+          if (targetLabel || quoteTrimmed) {
+            const quoteSnippet = quoteTrimmed
+              ? `${targetLabel ? ': ' : ''}“${quoteTrimmed.slice(0, 90)}”`
+              : ''
+            replyNoteHtml = `<div class="comment-reply">↩ ${escapeHtml(targetLabel)}${escapeHtml(quoteSnippet)}</div>`
+          }
+        }
+      }
+
+      const cPhotoIdx = photoIndexMap.get(cDomId) ?? null
+      const cMediaHtml = c.media
+        ? renderMediaHtml(c.media, cDomId, cPhotoIdx)
+        : ''
+      const cTextHtml =
+        c.text && c.text.length > 0
+          ? `<div class="comment-text">${renderMessageTextHtml(c.text, c.entities)}</div>`
+          : ''
+      const cReactHtml = renderReactionsHtml(c.reactions)
+      const cMarkupHtml = renderReplyMarkupHtml(c.replyMarkup)
+
+      return `<div class="comment-item${cIsSelf ? ' comment-self' : ''}" id="${escapeHtml(cDomId)}"><div class="comment-avatar">${avatarHtml}</div><div class="comment-body"><div class="comment-header"><span class="sender-name"${nameColor}>${escapeHtml(cName)}</span>${selfBadge}${userHtml}${roleHtml}${editedHtml}<time class="comment-time" datetime="${escapeHtml(cIso)}" title="${escapeHtml(cIso)}">${escapeHtml(cDay)} ${escapeHtml(cTime)}</time></div>${replyNoteHtml}${cMediaHtml}${cTextHtml}${cReactHtml}${cMarkupHtml}</div></div>`
+    })
+    .join('')
+
+  return `<details class="comments-thread" data-comments-search="${escapeHtml(commentsSearchText)}"><summary class="comments-summary">💬 ${summaryLabel}</summary><div class="comments-list">${itemsHtml}</div></details>`
+}
+
 function buildPlainExcerpt(msg: ExportedMessage): string {
   const clean = msg.text.replace(/\s+/g, ' ').trim()
   if (clean) {
@@ -943,10 +1156,18 @@ function renderStaticMessageHtml(
   const sender = senders[msg.senderKey]
   const senderName = sender?.displayName || msg.senderName || 'Unknown'
   const topic = msg.topicId !== null ? topicMap.get(msg.topicId) : undefined
+  const savedSourceLabel =
+    msg.savedPeerName?.replace(/\r?\n/g, ' ').trim() ||
+    (msg.savedPeerId !== null && msg.savedPeerId !== undefined
+      ? `Chat ${msg.savedPeerId}`
+      : null)
+  const commentsSearchText = collectCommentsSearchText(msg.comments, senders)
 
   const searchParts = [
     senderName,
     sender?.username ? `@${sender.username}` : '',
+    msg.authorSignature ?? '',
+    savedSourceLabel ?? '',
     msg.text,
     msg.action?.summary ?? '',
     msg.media?.fileName ?? '',
@@ -954,6 +1175,8 @@ function renderStaticMessageHtml(
     msg.media?.webpage?.title ?? '',
     msg.media?.location?.title ?? '',
     topic?.title ?? '',
+    collectMarkupSearchText(msg.replyMarkup),
+    commentsSearchText,
   ]
   const searchAttr = searchParts.filter(Boolean).join(' ').toLowerCase()
 
@@ -962,6 +1185,7 @@ function renderStaticMessageHtml(
     `id="${escapeHtml(domId)}"` +
     ` data-sender="${escapeHtml(msg.senderKey)}"` +
     ` data-topic="${msg.topicId !== null ? String(msg.topicId) : ''}"` +
+    ` data-source="${msg.savedPeerId !== null && msg.savedPeerId !== undefined ? String(msg.savedPeerId) : ''}"` +
     ` data-self="${isSelf ? '1' : '0'}"` +
     ` data-media="${msg.media ? '1' : '0'}"` +
     ` data-day="${escapeHtml(day)}"` +
@@ -975,34 +1199,52 @@ function renderStaticMessageHtml(
     const topicPill = topic
       ? `<span class="topic-chip-inline">${escapeHtml(topic.title)}</span> `
       : ''
+    const savedPill = savedSourceLabel
+      ? `<span class="saved-source-pill">Saved from: ${escapeHtml(savedSourceLabel)}</span> `
+      : ''
     const migPill = msg.isFromMigratedGroup
       ? ' <span class="mini-badge">Migrated</span>'
       : ''
-    return `<div class="msg-row msg-service-row" ${dataAttrs}><div class="service-pill">${topicPill}<span>${escapeHtml(summary)}</span>${migPill} <time class="service-time" datetime="${escapeHtml(fullIso)}" title="${escapeHtml(fullIso)}">${escapeHtml(timeShort)}</time></div></div>`
+    return `<div class="msg-row msg-service-row" ${dataAttrs}><div class="service-pill">${topicPill}${savedPill}<span>${escapeHtml(summary)}</span>${migPill} <time class="service-time" datetime="${escapeHtml(fullIso)}" title="${escapeHtml(fullIso)}">${escapeHtml(timeShort)}</time></div></div>`
   }
 
-  const rowCls = isSelf ? 'msg-row msg-self' : 'msg-row msg-other'
+  const isChannelPost = Boolean(msg.isChannelPost ?? chat.kind === 'channel')
+  const rowCls = isChannelPost
+    ? 'msg-row msg-channel-post'
+    : isSelf
+      ? 'msg-row msg-self'
+      : 'msg-row msg-other'
 
-  const avatarHtml = !isSelf
-    ? `<div class="msg-avatar-col">${renderAvatarHtml(sender?.avatarPath ?? null, senderName, msg.senderKey, 'avatar-md')}</div>`
-    : ''
+  const avatarPathForMsg = isChannelPost
+    ? (sender?.avatarPath ?? (chat.kind === 'channel' ? chat.avatarPath : null))
+    : (sender?.avatarPath ?? null)
+  const avatarHtml =
+    isChannelPost || !isSelf
+      ? `<div class="msg-avatar-col">${renderAvatarHtml(avatarPathForMsg, senderName, msg.senderKey, 'avatar-md')}</div>`
+      : ''
 
   // Sender header
-  const nameColor = isSelf ? '' : ` style="color:${hashColor(msg.senderKey)}"`
-  const selfBadge = isSelf ? '<span class="self-badge">You</span>' : ''
+  const showSelfBadge = isSelf && !isChannelPost
+  const nameColor = isChannelPost
+    ? ' style="color:var(--accent)"'
+    : isSelf
+      ? ''
+      : ` style="color:${hashColor(msg.senderKey)}"`
+  const selfBadge = showSelfBadge ? '<span class="self-badge">You</span>' : ''
   const usernameHtml = sender?.username
     ? `<span class="sender-username">@${escapeHtml(sender.username)}</span>`
     : ''
-  const roleLabel =
-    msg.fromRank ??
-    sender?.memberTitle ??
-    (sender?.isBot
-      ? 'Bot'
-      : sender?.memberStatus === 'creator'
-        ? 'Owner'
-        : sender?.memberStatus === 'admin'
-          ? 'Admin'
-          : null)
+  const roleLabel = isChannelPost
+    ? (msg.fromRank ?? null)
+    : (msg.fromRank ??
+      sender?.memberTitle ??
+      (sender?.isBot
+        ? 'Bot'
+        : sender?.memberStatus === 'creator'
+          ? 'Owner'
+          : sender?.memberStatus === 'admin'
+            ? 'Admin'
+            : null))
   const roleHtml = roleLabel
     ? `<span class="role-pill">${escapeHtml(roleLabel)}</span>`
     : ''
@@ -1014,6 +1256,11 @@ function renderStaticMessageHtml(
     : ''
 
   const senderHeaderHtml = `<div class="msg-header"><span class="sender-name"${nameColor}>${escapeHtml(senderName)}</span>${selfBadge}${usernameHtml}${roleHtml}${topicBadgeHtml}${migBadgeHtml}</div>`
+
+  // Saved Messages / Monoforum source pill
+  const savedSourceHtml = savedSourceLabel
+    ? `<div class="saved-source-banner"><span class="saved-source-pill">Saved from: ${escapeHtml(savedSourceLabel)}</span></div>`
+    : ''
 
   // Forward header
   let forwardHtml = ''
@@ -1078,18 +1325,64 @@ function renderStaticMessageHtml(
   const reactionsHtml = renderReactionsHtml(msg.reactions)
 
   // Footer
-  const sigHtml = msg.authorSignature
-    ? `<span class="msg-sig">${escapeHtml(msg.authorSignature)}</span>`
-    : ''
   const pinnedHtml = msg.isPinned
     ? '<span class="msg-pinned" title="Pinned message">📌</span>'
     : ''
   const editedHtml = msg.editDate
     ? `<span class="msg-edited" title="Edited ${escapeHtml(msg.editDate)}">edited</span>`
     : ''
-  const footerHtml = `<div class="msg-footer">${sigHtml}${pinnedHtml}${editedHtml}<time class="msg-time" datetime="${escapeHtml(fullIso)}" title="${escapeHtml(fullIso)}">${escapeHtml(timeShort)}</time><a class="msg-anchor" href="#${escapeHtml(domId)}" title="Message #${msg.id}">#${msg.id}</a></div>`
 
-  return `<article class="${rowCls}" ${dataAttrs}>${avatarHtml}<div class="msg-bubble">${senderHeaderHtml}${forwardHtml}${replyHtml}${mediaHtml}${textHtml}${reactionsHtml}${footerHtml}</div></article>`
+  let footerHtml: string
+  if (isChannelPost) {
+    const metrics: string[] = []
+    if (msg.views !== null && msg.views !== undefined) {
+      metrics.push(
+        `<span class="post-metric" title="Views">👁 ${msg.views.toLocaleString('en-US')}</span>`,
+      )
+    }
+    if (msg.forwards !== null && msg.forwards !== undefined) {
+      metrics.push(
+        `<span class="post-metric" title="Forwards">↗ ${msg.forwards.toLocaleString('en-US')}</span>`,
+      )
+    }
+    const commentsTotal =
+      msg.comments && msg.comments.length > 0
+        ? Math.max(msg.comments.length, msg.repliesCount ?? 0)
+        : (msg.repliesCount ?? 0)
+    if (commentsTotal > 0) {
+      metrics.push(
+        `<span class="post-metric" title="Comments">💬 ${commentsTotal.toLocaleString('en-US')}</span>`,
+      )
+    }
+    if (msg.authorSignature?.trim()) {
+      metrics.push(
+        `<span class="msg-sig" title="Author signature">— ${escapeHtml(msg.authorSignature.trim())}</span>`,
+      )
+    }
+    const leftHtml =
+      metrics.length > 0
+        ? `<span class="post-metrics">${metrics.join('')}</span>`
+        : ''
+    const rightHtml = `<span class="msg-footer-right">${pinnedHtml}${editedHtml}<time class="msg-time" datetime="${escapeHtml(fullIso)}" title="${escapeHtml(fullIso)}">${escapeHtml(timeShort)}</time><a class="msg-anchor" href="#${escapeHtml(domId)}" title="Message #${msg.id}">#${msg.id}</a></span>`
+    footerHtml = `<div class="msg-footer channel-post-footer">${leftHtml}${rightHtml}</div>`
+  } else {
+    const sigHtml = msg.authorSignature
+      ? `<span class="msg-sig">${escapeHtml(msg.authorSignature)}</span>`
+      : ''
+    footerHtml = `<div class="msg-footer">${sigHtml}${pinnedHtml}${editedHtml}<time class="msg-time" datetime="${escapeHtml(fullIso)}" title="${escapeHtml(fullIso)}">${escapeHtml(timeShort)}</time><a class="msg-anchor" href="#${escapeHtml(domId)}" title="Message #${msg.id}">#${msg.id}</a></div>`
+  }
+
+  // Reply markup buttons & inline channel comments beneath the bubble
+  const replyMarkupHtml = renderReplyMarkupHtml(msg.replyMarkup)
+  const commentsHtml = renderCommentsThreadHtml(
+    msg.comments,
+    msg,
+    senders,
+    photoIndexMap,
+    commentsSearchText,
+  )
+
+  return `<article class="${rowCls}" ${dataAttrs}>${avatarHtml}<div class="msg-col"><div class="msg-bubble">${senderHeaderHtml}${savedSourceHtml}${forwardHtml}${replyHtml}${mediaHtml}${textHtml}${reactionsHtml}${footerHtml}</div>${replyMarkupHtml}${commentsHtml}</div></article>`
 }
 
 function buildStylesheet(): string {
@@ -1199,6 +1492,13 @@ html, body {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.kind-badge.kind-bot {
+  background: rgba(166, 149, 231, 0.2);
+  color: #7c63d6;
+}
+[data-theme="dark"] .kind-badge.kind-bot {
+  color: #c2b4f7;
+}
 .mini-badge {
   display: inline-flex;
   align-items: center;
@@ -1208,6 +1508,14 @@ html, body {
   font-weight: 600;
   background: var(--bg-pill);
   color: var(--text-secondary);
+}
+.badge-verified {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.badge-linked {
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
 }
 .header-meta {
   margin-top: 4px;
@@ -1267,6 +1575,10 @@ html, body {
 .avatar-lg { width: 54px; height: 54px; font-size: 1.25rem; }
 .avatar-md { width: 38px; height: 38px; font-size: 0.9rem; }
 .avatar-sm { width: 32px; height: 32px; font-size: 0.8rem; }
+.avatar-saved {
+  background: linear-gradient(135deg, #3390ec, #58b4ff);
+  color: #ffffff;
+}
 
 .toolbar {
   position: sticky;
@@ -1414,6 +1726,10 @@ html, body {
 .msg-other {
   justify-content: flex-start;
 }
+.msg-channel-post {
+  justify-content: flex-start;
+  align-items: flex-start;
+}
 .msg-service-row {
   justify-content: center;
   margin: 4px 0;
@@ -1436,8 +1752,22 @@ html, body {
   width: 38px;
   flex-shrink: 0;
 }
-.msg-bubble {
+.msg-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   max-width: min(760px, 86%);
+  min-width: 0;
+}
+.msg-self .msg-col { align-items: flex-end; }
+.msg-other .msg-col { align-items: flex-start; }
+.msg-channel-post .msg-col {
+  max-width: min(840px, 100%);
+  flex: 1;
+  align-items: stretch;
+}
+.msg-bubble {
+  max-width: 100%;
   min-width: 140px;
   padding: 8px 12px 6px;
   border-radius: 14px;
@@ -1452,6 +1782,12 @@ html, body {
 .msg-self .msg-bubble {
   background: var(--bg-bubble-self);
   border-bottom-right-radius: 4px;
+}
+.msg-channel-post .msg-bubble {
+  background: var(--bg-bubble-other);
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  padding: 11px 15px 9px;
 }
 .msg-highlight .msg-bubble, .msg-highlight .service-pill {
   animation: pulse-highlight 2s ease-out;
@@ -1502,6 +1838,20 @@ html, body {
   font-size: 0.78rem;
   color: var(--accent);
   margin-bottom: 5px;
+}
+.saved-source-banner {
+  margin-bottom: 5px;
+}
+.saved-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .reply-preview {
   display: block;
@@ -1878,12 +2228,177 @@ html, body {
   font-size: 0.72rem;
   color: var(--text-muted);
 }
+.msg-footer.channel-post-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.post-metrics {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.post-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+.msg-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
 .msg-anchor {
   color: var(--text-muted);
   text-decoration: none;
 }
 .msg-anchor:hover { text-decoration: underline; }
 .msg-edited { font-style: italic; }
+
+.reply-markup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+}
+.reply-markup-row {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+}
+.markup-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+  box-shadow: var(--shadow-bubble);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.markup-btn-link {
+  color: var(--accent);
+  cursor: pointer;
+}
+.markup-btn-link:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.markup-btn-ext {
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+
+.comments-thread {
+  width: 100%;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-bubble);
+  overflow: hidden;
+}
+.comments-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 8px 13px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+}
+.comments-summary::-webkit-details-marker { display: none; }
+.comments-summary::after {
+  content: '▾';
+  margin-left: auto;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+.comments-thread[open] > .comments-summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.comments-thread[open] > .comments-summary::after {
+  transform: rotate(180deg);
+}
+.comments-summary:hover {
+  background: var(--bg-card);
+}
+.comments-list {
+  display: flex;
+  flex-direction: column;
+}
+.comment-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.86rem;
+}
+.comment-item:last-child { border-bottom: none; }
+.comment-item.comment-self { background: var(--bg-card); }
+.comment-body {
+  flex: 1;
+  min-width: 0;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.comment-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-bottom: 3px;
+  font-size: 0.8rem;
+}
+.comment-time {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.comment-reply {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+  margin-bottom: 4px;
+}
+.comment-text {
+  font-size: 0.88rem;
+  line-height: 1.44;
+}
+.comment-service-text {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+.comments-thread .media-photo,
+.comments-thread .media-video {
+  max-height: 260px;
+}
 
 .load-bar {
   align-self: center;
@@ -1966,7 +2481,8 @@ html, body {
   .chat-header { padding: 14px 12px 12px; }
   .toolbar { padding: 8px 10px; }
   .chat-stream { padding: 10px 8px 32px; }
-  .msg-bubble { max-width: 92%; }
+  .msg-col { max-width: 92%; }
+  .msg-channel-post .msg-col { max-width: 100%; }
   .msg-avatar-col { width: 32px; }
   .avatar-md { width: 32px; height: 32px; font-size: 0.8rem; }
   .date-divider { top: 146px; }
@@ -2012,6 +2528,7 @@ function buildClientScript(isDynamicMode: boolean): string {
   var searchClear = document.getElementById('search-clear');
   var senderSelect = document.getElementById('sender-filter');
   var topicSelect = document.getElementById('topic-filter');
+  var sourceSelect = document.getElementById('source-filter');
   var topicPillsEl = document.getElementById('topic-pills');
   var toggleSelfBtn = document.getElementById('toggle-self');
   var toggleMediaBtn = document.getElementById('toggle-media');
@@ -2031,6 +2548,7 @@ function buildClientScript(isDynamicMode: boolean): string {
     query: '',
     sender: '',
     topic: '',
+    source: '',
     selfOnly: false,
     mediaOnly: false
   };
@@ -2110,7 +2628,7 @@ function buildClientScript(isDynamicMode: boolean): string {
   }
 
   function hasActiveFilters() {
-    return Boolean(state.query || state.sender || state.topic || state.selfOnly || state.mediaOnly);
+    return Boolean(state.query || state.sender || state.topic || state.source || state.selfOnly || state.mediaOnly);
   }
 
   function updateControlStates() {
@@ -2184,11 +2702,13 @@ function buildClientScript(isDynamicMode: boolean): string {
     state.query = '';
     state.sender = '';
     state.topic = '';
+    state.source = '';
     state.selfOnly = false;
     state.mediaOnly = false;
     if (searchInput) searchInput.value = '';
     if (senderSelect) senderSelect.value = '';
     if (topicSelect) topicSelect.value = '';
+    if (sourceSelect) sourceSelect.value = '';
     updateControlStates();
     applyFiltersImpl();
   }
@@ -2220,6 +2740,13 @@ function buildClientScript(isDynamicMode: boolean): string {
   if (topicSelect) {
     topicSelect.addEventListener('change', function () {
       state.topic = topicSelect.value;
+      updateControlStates();
+      applyFiltersImpl();
+    });
+  }
+  if (sourceSelect) {
+    sourceSelect.addEventListener('change', function () {
+      state.source = sourceSelect.value;
       updateControlStates();
       applyFiltersImpl();
     });
@@ -2281,11 +2808,30 @@ function buildStaticFilterJs(): string {
         if (match && state.mediaOnly && row.getAttribute('data-media') !== '1') match = false;
         if (match && state.sender && row.getAttribute('data-sender') !== state.sender) match = false;
         if (match && state.topic && row.getAttribute('data-topic') !== state.topic) match = false;
+        if (match && state.source && row.getAttribute('data-source') !== state.source) match = false;
         if (match && state.query) {
           var hay = row.getAttribute('data-search') || '';
           if (hay.indexOf(state.query) === -1) match = false;
         }
         row.classList.toggle('hidden', !match);
+        var cDetails = row.querySelector('.comments-thread');
+        if (cDetails) {
+          if (match && state.query) {
+            var cHay = cDetails.getAttribute('data-comments-search') || '';
+            if (cHay.indexOf(state.query) !== -1) {
+              if (!cDetails.open) {
+                cDetails.open = true;
+                cDetails.setAttribute('data-auto-opened', '1');
+              }
+            } else if (cDetails.getAttribute('data-auto-opened') === '1') {
+              cDetails.open = false;
+              cDetails.removeAttribute('data-auto-opened');
+            }
+          } else if (cDetails.getAttribute('data-auto-opened') === '1') {
+            cDetails.open = false;
+            cDetails.removeAttribute('data-auto-opened');
+          }
+        }
         if (match) {
           shown += 1;
           var d = row.getAttribute('data-day');
@@ -2329,10 +2875,27 @@ function buildDynamicRendererJs(): string {
     var senders = data.senders || {};
     var topics = data.topics || [];
     var chatId = data.chatId;
+    var chatKind = data.chatKind || 'group';
+    var chatAvatarPath = data.chatAvatarPath || null;
 
     var topicMap = Object.create(null);
     for (var ti = 0; ti < topics.length; ti++) {
       topicMap[String(topics[ti].id)] = topics[ti];
+    }
+
+    function formatChatKind(kind) {
+      switch (kind) {
+        case 'private': return 'Private';
+        case 'saved': return 'Saved Messages';
+        case 'bot': return 'Bot';
+        case 'channel': return 'Channel';
+        case 'monoforum': return 'Channel DM';
+        case 'group': return 'Group';
+        case 'supergroup': return 'Supergroup';
+        case 'forum': return 'Forum';
+        case 'gigagroup': return 'Gigagroup';
+        default: return 'Chat';
+      }
     }
 
     var COLORS = ['#e17076','#faa774','#a695e7','#7bc862','#6ec9cb','#65aadd','#ee7aae','#7c8ce0'];
@@ -2515,62 +3078,126 @@ function buildDynamicRendererJs(): string {
       return '<div class="media-missing ' + (fail ? 'media-status-failed' : 'media-status-skipped') + '"><div class="media-missing-head"><span class="media-missing-label">' + esc(label) + '</span><span class="media-missing-badge">' + (fail ? 'Download failed' : 'Skipped') + '</span></div>' + (details.length ? '<div class="media-missing-meta">' + esc(details.join(' · ')) + '</div>' : '') + (media.downloadError ? '<div class="media-missing-reason">' + esc(media.downloadError) + '</div>' : '') + '</div>';
     }
 
+    function collectMarkupTextDyn(markup) {
+      if (!markup || !Array.isArray(markup.rows) || !markup.rows.length) return '';
+      var out = [];
+      for (var ri = 0; ri < markup.rows.length; ri++) {
+        var row = markup.rows[ri];
+        if (!Array.isArray(row)) continue;
+        for (var bi = 0; bi < row.length; bi++) {
+          if (row[bi] && row[bi].text) out.push(row[bi].text);
+        }
+      }
+      return out.join(' ');
+    }
+
+    function collectCommentsTextDyn(comments) {
+      if (!Array.isArray(comments) || !comments.length) return '';
+      var out = [];
+      for (var ci = 0; ci < comments.length; ci++) {
+        var c = comments[ci];
+        if (!c) continue;
+        var cs = senders[c.senderKey];
+        out.push(
+          (cs && cs.displayName) || c.senderName || '',
+          (cs && cs.username) ? '@' + cs.username : '',
+          c.text || '',
+          (c.action && c.action.summary) || '',
+          (c.media && c.media.fileName) || '',
+          (c.media && c.media.poll && c.media.poll.question) || '',
+          (c.media && c.media.webpage && c.media.webpage.title) || '',
+          (c.media && c.media.location && c.media.location.title) || '',
+          collectMarkupTextDyn(c.replyMarkup)
+        );
+      }
+      return out.filter(Boolean).join(' ').toLowerCase();
+    }
+
     var msgIndexByKey = Object.create(null);
     var searchHaystacks = new Array(messages.length);
+    var commentSearchHaystacks = new Array(messages.length);
     for (var i = 0; i < messages.length; i++) {
       var m = messages[i];
       msgIndexByKey[m.sourceChatId + ':' + m.id] = i;
       var s = senders[m.senderKey];
       var t = m.topicId != null ? topicMap[String(m.topicId)] : null;
+      var cSearch = collectCommentsTextDyn(m.comments);
+      commentSearchHaystacks[i] = cSearch;
+      var savedSearch = (m.savedPeerName && String(m.savedPeerName).replace(/\\r?\\n/g, ' ').trim())
+        || (m.savedPeerId != null ? 'Chat ' + m.savedPeerId : '');
       searchHaystacks[i] = [
         (s && s.displayName) || m.senderName || '',
         (s && s.username) ? '@' + s.username : '',
+        m.authorSignature || '',
+        savedSearch,
         m.text || '',
         (m.action && m.action.summary) || '',
         (m.media && m.media.fileName) || '',
         (m.media && m.media.poll && m.media.poll.question) || '',
         (m.media && m.media.webpage && m.media.webpage.title) || '',
         (m.media && m.media.location && m.media.location.title) || '',
-        (t && t.title) || ''
+        (t && t.title) || '',
+        collectMarkupTextDyn(m.replyMarkup),
+        cSearch
       ].join(' ').toLowerCase();
     }
 
     var filteredIndices = [];
-    var photoIndexByMsgIdx = Object.create(null);
+    var photoIndexByKey = Object.create(null);
     var PAGE_SIZE = 250;
     var winStart = 0;
     var winEnd = 0;
 
     function rebuildLightboxForFiltered() {
       lightboxItems = [];
-      photoIndexByMsgIdx = Object.create(null);
+      photoIndexByKey = Object.create(null);
       for (var fi = 0; fi < filteredIndices.length; fi++) {
         var idx = filteredIndices[fi];
         var m = messages[idx];
+        var msgDomId = 'msg-' + m.sourceChatId + '-' + m.id;
         if (!m.isService && m.media && m.media.type === 'photo' && m.media.downloadStatus === 'downloaded') {
           var src = relMedia(m.media.localPath);
           if (src) {
             var s = senders[m.senderKey];
-            photoIndexByMsgIdx[idx] = lightboxItems.length;
+            photoIndexByKey[msgDomId] = lightboxItems.length;
             lightboxItems.push({
               src: src,
               caption: m.text || '',
               sender: (s && s.displayName) || m.senderName || 'Unknown',
               date: msgIso(m).replace('T', ' ').slice(0, 19) + ' UTC',
-              msgDomId: 'msg-' + m.sourceChatId + '-' + m.id
+              msgDomId: msgDomId
             });
+          }
+        }
+        if (Array.isArray(m.comments) && m.comments.length) {
+          for (var ci = 0; ci < m.comments.length; ci++) {
+            var c = m.comments[ci];
+            if (!c || c.isService || !c.media || c.media.type !== 'photo' || c.media.downloadStatus !== 'downloaded') continue;
+            var cSrc = relMedia(c.media.localPath);
+            if (cSrc) {
+              var cDomId = 'comment-' + m.sourceChatId + '-' + m.id + '-' + c.sourceChatId + '-' + c.id;
+              var cs = senders[c.senderKey];
+              photoIndexByKey[cDomId] = lightboxItems.length;
+              lightboxItems.push({
+                src: cSrc,
+                caption: c.text || '',
+                sender: (cs && cs.displayName) || c.senderName || 'Unknown',
+                date: msgIso(c).replace('T', ' ').slice(0, 19) + ' UTC',
+                msgDomId: cDomId
+              });
+            }
           }
         }
       }
     }
 
-    function renderMediaDyn(media, domId, msgIdx) {
+    function renderMediaDyn(media, domId) {
       var url = relMedia(media.localPath);
       var ok = media.downloadStatus === 'downloaded' && url;
       switch (media.type) {
         case 'photo': {
           if (!ok) return missingMedia('Photo', media);
-          var pIdx = photoIndexByMsgIdx[msgIdx];
+          var pIdx = photoIndexByKey[domId];
           var attr = pIdx !== undefined ? ' data-lightbox-index="' + pIdx + '"' : '';
           return '<div class="media-block">' + wrapSpoiler('<img class="media-photo" src="' + esc(url) + '" loading="lazy" alt="Photo"' + attr + ' data-msg-id="' + esc(domId) + '">', media.hasSpoiler) + '</div>';
         }
@@ -2703,6 +3330,108 @@ function buildDynamicRendererJs(): string {
       return '';
     }
 
+    function renderReactionsDyn(reactions) {
+      if (!Array.isArray(reactions) || !reactions.length) return '';
+      return '<div class="reactions-row">' + reactions.map(function (r) {
+        return '<span class="reaction-pill' + (r.chosenBySelf ? ' reaction-self' : '') + '"><span class="reaction-emoji">' + esc(r.isPaid ? '⭐' : (r.emoji || '✨')) + '</span><span class="reaction-count">' + r.count.toLocaleString() + '</span></span>';
+      }).join('') + '</div>';
+    }
+
+    function renderReplyMarkupDyn(markup) {
+      if (!markup || !Array.isArray(markup.rows) || !markup.rows.length) return '';
+      var rowsHtml = [];
+      for (var ri = 0; ri < markup.rows.length; ri++) {
+        var row = markup.rows[ri];
+        if (!Array.isArray(row) || !row.length) continue;
+        var btns = [];
+        for (var bi = 0; bi < row.length; bi++) {
+          var btn = row[bi];
+          if (!btn) continue;
+          var lbl = String(btn.text || btn.type || 'Button').replace(/\\r?\\n/g, ' ').trim() || 'Button';
+          var u = safeUrl(btn.url);
+          if (u) {
+            btns.push('<a class="markup-btn markup-btn-link" href="' + esc(u) + '" target="_blank" rel="noopener noreferrer" title="' + esc(u) + '">' + esc(lbl) + '<span class="markup-btn-ext" aria-hidden="true">↗</span></a>');
+          } else {
+            var ttl = btn.type ? ' title="' + esc(btn.type) + '"' : '';
+            btns.push('<span class="markup-btn"' + ttl + '>' + esc(lbl) + '</span>');
+          }
+        }
+        if (btns.length) rowsHtml.push('<div class="reply-markup-row">' + btns.join('') + '</div>');
+      }
+      if (!rowsHtml.length) return '';
+      return '<div class="reply-markup" data-markup-kind="' + esc(markup.kind || 'inline') + '">' + rowsHtml.join('') + '</div>';
+    }
+
+    function renderCommentsDyn(comments, parentMsg, autoOpen) {
+      if (!Array.isArray(comments) || !comments.length) return '';
+      var commentById = Object.create(null);
+      for (var cmi = 0; cmi < comments.length; cmi++) {
+        if (comments[cmi]) commentById[String(comments[cmi].id)] = comments[cmi];
+      }
+      var cnt = comments.length;
+      var sumLabel = cnt.toLocaleString() + (cnt === 1 ? ' comment' : ' comments');
+      var items = [];
+      for (var ci = 0; ci < comments.length; ci++) {
+        var c = comments[ci];
+        if (!c) continue;
+        var cDomId = 'comment-' + parentMsg.sourceChatId + '-' + parentMsg.id + '-' + c.sourceChatId + '-' + c.id;
+        var cIso = msgIso(c);
+        var cDay = cIso.slice(0, 10);
+        var cTime = cIso.slice(11, 16);
+        var cs = senders[c.senderKey];
+        var cName = (cs && cs.displayName) || c.senderName || 'Unknown';
+        var cIsSelf = Boolean(c.fromSelf || (cs && cs.isSelf));
+
+        if (c.isService) {
+          var cSum = (c.action && c.action.summary) || c.text || 'Service action';
+          items.push('<div class="comment-item comment-service" id="' + esc(cDomId) + '"><div class="comment-body"><span class="comment-service-text">' + esc(cSum) + '</span></div><time class="comment-time" datetime="' + esc(cIso) + '" title="' + esc(cIso) + '">' + esc(cDay + ' ' + cTime) + '</time></div>');
+          continue;
+        }
+
+        var cAvSrc = relMedia(cs && cs.avatarPath);
+        var cAvHtml = cAvSrc
+          ? '<img class="avatar avatar-sm" src="' + esc(cAvSrc) + '" loading="lazy" alt="' + esc(cName) + '">'
+          : '<div class="avatar avatar-sm avatar-initials" style="background:' + colorFor(c.senderKey) + '" aria-hidden="true">' + esc(initialsOf(cName)) + '</div>';
+        var cRole = c.fromRank || (cs && cs.memberTitle) || (cs && cs.isBot ? 'Bot' : (cs && cs.memberStatus === 'creator' ? 'Owner' : (cs && cs.memberStatus === 'admin' ? 'Admin' : null)));
+        var cHdr = '<div class="comment-header"><span class="sender-name"' + (cIsSelf ? '' : ' style="color:' + colorFor(c.senderKey) + '"') + '>' + esc(cName) + '</span>' + (cIsSelf ? '<span class="self-badge">You</span>' : '') + (cs && cs.username ? '<span class="sender-username">@' + esc(cs.username) + '</span>' : '') + (cRole ? '<span class="role-pill">' + esc(cRole) + '</span>' : '') + (c.editDate ? '<span class="msg-edited" title="Edited ' + esc(c.editDate) + '">edited</span>' : '') + '<time class="comment-time" datetime="' + esc(cIso) + '" title="' + esc(cIso) + '">' + esc(cDay + ' ' + cTime) + '</time></div>';
+
+        var cReply = '';
+        if (c.replyTo) {
+          var cr = c.replyTo;
+          var cQuote = cr.quoteText ? String(cr.quoteText).trim() : '';
+          var isImplicitParent = cr.origin === 'same_chat'
+            && !cr.isQuote
+            && !cQuote
+            && (cr.threadId == null
+              || cr.messageId === cr.threadId
+              || cr.messageId === parentMsg.id
+              || cr.messageId === c.parentPostId);
+          if (!isImplicitParent) {
+            var rComment = cr.messageId != null ? commentById[String(cr.messageId)] : null;
+            var rAuthor = cr.senderName || (rComment ? ((senders[rComment.senderKey] && senders[rComment.senderKey].displayName) || rComment.senderName) : null);
+            var tLbl = '';
+            if (rAuthor && cr.messageId != null) tLbl = rAuthor + ' (#' + cr.messageId + ')';
+            else if (rAuthor) tLbl = rAuthor;
+            else if (cr.messageId != null) tLbl = '#' + cr.messageId;
+            else if (cr.origin === 'other_chat') tLbl = 'Another chat';
+            else if (cr.origin === 'private') tLbl = 'Private message';
+            if (tLbl || cQuote) {
+              var qSnip = cQuote ? ((tLbl ? ': ' : '') + '“' + cQuote.slice(0, 90) + '”') : '';
+              cReply = '<div class="comment-reply">↩ ' + esc(tLbl) + esc(qSnip) + '</div>';
+            }
+          }
+        }
+
+        var cMedia = c.media ? renderMediaDyn(c.media, cDomId) : '';
+        var cText = c.text ? '<div class="comment-text">' + renderEntities(c.text, c.entities) + '</div>' : '';
+        var cReact = renderReactionsDyn(c.reactions);
+        var cMarkup = renderReplyMarkupDyn(c.replyMarkup);
+
+        items.push('<div class="comment-item' + (cIsSelf ? ' comment-self' : '') + '" id="' + esc(cDomId) + '"><div class="comment-avatar">' + cAvHtml + '</div><div class="comment-body">' + cHdr + cReply + cMedia + cText + cReact + cMarkup + '</div></div>');
+      }
+      return '<details class="comments-thread"' + (autoOpen ? ' open' : '') + '><summary class="comments-summary">💬 ' + sumLabel + '</summary><div class="comments-list">' + items.join('') + '</div></details>';
+    }
+
     function renderMessageDyn(msgIdx) {
       var m = messages[msgIdx];
       var domId = 'msg-' + m.sourceChatId + '-' + m.id;
@@ -2711,20 +3440,33 @@ function buildDynamicRendererJs(): string {
       var s = senders[m.senderKey];
       var sName = (s && s.displayName) || m.senderName || 'Unknown';
       var t = m.topicId != null ? topicMap[String(m.topicId)] : null;
+      var savedLabel = (m.savedPeerName && String(m.savedPeerName).replace(/\\r?\\n/g, ' ').trim())
+        || (m.savedPeerId != null ? 'Chat ' + m.savedPeerId : '');
 
       if (m.isService) {
         var sum = (m.action && m.action.summary) || m.text || 'Service action';
-        return '<div class="msg-row msg-service-row" id="' + esc(domId) + '"><div class="service-pill">' + (t ? '<span class="topic-chip-inline">' + esc(t.title) + '</span> ' : '') + '<span>' + esc(sum) + '</span>' + (m.isFromMigratedGroup ? ' <span class="mini-badge">Migrated</span>' : '') + ' <time class="service-time" title="' + esc(iso) + '">' + esc(timeShort) + '</time></div></div>';
+        var sPill = savedLabel ? '<span class="saved-source-pill">Saved from: ' + esc(savedLabel) + '</span> ' : '';
+        return '<div class="msg-row msg-service-row" id="' + esc(domId) + '"><div class="service-pill">' + (t ? '<span class="topic-chip-inline">' + esc(t.title) + '</span> ' : '') + sPill + '<span>' + esc(sum) + '</span>' + (m.isFromMigratedGroup ? ' <span class="mini-badge">Migrated</span>' : '') + ' <time class="service-time" title="' + esc(iso) + '">' + esc(timeShort) + '</time></div></div>';
       }
 
+      var isChannelPost = Boolean(m.isChannelPost != null ? m.isChannelPost : chatKind === 'channel');
       var isSelf = Boolean(m.fromSelf || (s && s.isSelf));
+      var rowCls = isChannelPost ? 'msg-row msg-channel-post' : (isSelf ? 'msg-row msg-self' : 'msg-row msg-other');
+
       var avHtml = '';
-      if (!isSelf) {
-        var avSrc = relMedia(s && s.avatarPath);
+      if (isChannelPost || !isSelf) {
+        var avPath = isChannelPost ? ((s && s.avatarPath) || (chatKind === 'channel' ? chatAvatarPath : null)) : (s && s.avatarPath);
+        var avSrc = relMedia(avPath);
         avHtml = '<div class="msg-avatar-col">' + (avSrc ? '<img class="avatar avatar-md" src="' + esc(avSrc) + '" loading="lazy" alt="' + esc(sName) + '">' : '<div class="avatar avatar-md avatar-initials" style="background:' + colorFor(m.senderKey) + '">' + esc(initialsOf(sName)) + '</div>') + '</div>';
       }
-      var role = m.fromRank || (s && s.memberTitle) || (s && s.isBot ? 'Bot' : (s && s.memberStatus === 'creator' ? 'Owner' : (s && s.memberStatus === 'admin' ? 'Admin' : null)));
-      var hdr = '<div class="msg-header"><span class="sender-name"' + (isSelf ? '' : ' style="color:' + colorFor(m.senderKey) + '"') + '>' + esc(sName) + '</span>' + (isSelf ? '<span class="self-badge">You</span>' : '') + (s && s.username ? '<span class="sender-username">@' + esc(s.username) + '</span>' : '') + (role ? '<span class="role-pill">' + esc(role) + '</span>' : '') + (t ? '<span class="topic-chip-inline">' + esc(t.title) + '</span>' : '') + (m.isFromMigratedGroup ? '<span class="mini-badge">Migrated</span>' : '') + '</div>';
+
+      var showSelfBadge = isSelf && !isChannelPost;
+      var nameStyle = isChannelPost ? ' style="color:var(--accent)"' : (isSelf ? '' : ' style="color:' + colorFor(m.senderKey) + '"');
+      var role = isChannelPost
+        ? (m.fromRank || null)
+        : (m.fromRank || (s && s.memberTitle) || (s && s.isBot ? 'Bot' : (s && s.memberStatus === 'creator' ? 'Owner' : (s && s.memberStatus === 'admin' ? 'Admin' : null))));
+      var hdr = '<div class="msg-header"><span class="sender-name"' + nameStyle + '>' + esc(sName) + '</span>' + (showSelfBadge ? '<span class="self-badge">You</span>' : '') + (s && s.username ? '<span class="sender-username">@' + esc(s.username) + '</span>' : '') + (role ? '<span class="role-pill">' + esc(role) + '</span>' : '') + (t ? '<span class="topic-chip-inline">' + esc(t.title) + '</span>' : '') + (m.isFromMigratedGroup ? '<span class="mini-badge">Migrated</span>' : '') + '</div>';
+      var savedHtml = savedLabel ? '<div class="saved-source-banner"><span class="saved-source-pill">Saved from: ' + esc(savedLabel) + '</span></div>' : '';
 
       var fwd = '';
       if (m.forward) {
@@ -2747,16 +3489,32 @@ function buildDynamicRendererJs(): string {
         rpl = '<div' + rAttrs + '><div class="reply-author">' + esc(tgtAuthor) + (rp.isQuote ? ' <span class="reply-quote-tag">Quote</span>' : '') + '</div>' + (qHtml ? '<div class="reply-excerpt">' + qHtml + '</div>' : '') + '</div>';
       }
 
-      var mediaHtml = m.media ? renderMediaDyn(m.media, domId, msgIdx) : '';
+      var mediaHtml = m.media ? renderMediaDyn(m.media, domId) : '';
       var textHtml = m.text ? '<div class="msg-text">' + renderEntities(m.text, m.entities) + '</div>' : '';
-      var reactHtml = (m.reactions && m.reactions.length)
-        ? '<div class="reactions-row">' + m.reactions.map(function (r) {
-            return '<span class="reaction-pill' + (r.chosenBySelf ? ' reaction-self' : '') + '"><span class="reaction-emoji">' + esc(r.isPaid ? '⭐' : (r.emoji || '✨')) + '</span><span class="reaction-count">' + r.count.toLocaleString() + '</span></span>';
-          }).join('') + '</div>'
-        : '';
-      var ftr = '<div class="msg-footer">' + (m.authorSignature ? '<span class="msg-sig">' + esc(m.authorSignature) + '</span>' : '') + (m.isPinned ? '<span class="msg-pinned" title="Pinned">📌</span>' : '') + (m.editDate ? '<span class="msg-edited" title="Edited ' + esc(m.editDate) + '">edited</span>' : '') + '<time class="msg-time" title="' + esc(iso) + '">' + esc(timeShort) + '</time><a class="msg-anchor" href="#' + esc(domId) + '">#' + m.id + '</a></div>';
+      var reactHtml = renderReactionsDyn(m.reactions);
 
-      return '<article class="msg-row ' + (isSelf ? 'msg-self' : 'msg-other') + '" id="' + esc(domId) + '">' + avHtml + '<div class="msg-bubble">' + hdr + fwd + rpl + mediaHtml + textHtml + reactHtml + ftr + '</div></article>';
+      var pinnedHtml = m.isPinned ? '<span class="msg-pinned" title="Pinned">📌</span>' : '';
+      var editedHtml = m.editDate ? '<span class="msg-edited" title="Edited ' + esc(m.editDate) + '">edited</span>' : '';
+      var ftr;
+      if (isChannelPost) {
+        var metrics = [];
+        if (m.views != null) metrics.push('<span class="post-metric" title="Views">👁 ' + Number(m.views).toLocaleString() + '</span>');
+        if (m.forwards != null) metrics.push('<span class="post-metric" title="Forwards">↗ ' + Number(m.forwards).toLocaleString() + '</span>');
+        var cTotal = (Array.isArray(m.comments) && m.comments.length) ? Math.max(m.comments.length, m.repliesCount || 0) : (m.repliesCount || 0);
+        if (cTotal > 0) metrics.push('<span class="post-metric" title="Comments">💬 ' + Number(cTotal).toLocaleString() + '</span>');
+        if (m.authorSignature && String(m.authorSignature).trim()) metrics.push('<span class="msg-sig" title="Author signature">— ' + esc(String(m.authorSignature).trim()) + '</span>');
+        var leftM = metrics.length ? '<span class="post-metrics">' + metrics.join('') + '</span>' : '';
+        var rightM = '<span class="msg-footer-right">' + pinnedHtml + editedHtml + '<time class="msg-time" title="' + esc(iso) + '">' + esc(timeShort) + '</time><a class="msg-anchor" href="#' + esc(domId) + '">#' + m.id + '</a></span>';
+        ftr = '<div class="msg-footer channel-post-footer">' + leftM + rightM + '</div>';
+      } else {
+        ftr = '<div class="msg-footer">' + (m.authorSignature ? '<span class="msg-sig">' + esc(m.authorSignature) + '</span>' : '') + pinnedHtml + editedHtml + '<time class="msg-time" title="' + esc(iso) + '">' + esc(timeShort) + '</time><a class="msg-anchor" href="#' + esc(domId) + '">#' + m.id + '</a></div>';
+      }
+
+      var markupHtml = renderReplyMarkupDyn(m.replyMarkup);
+      var openComments = Boolean(state.query && commentSearchHaystacks[msgIdx] && commentSearchHaystacks[msgIdx].indexOf(state.query) !== -1);
+      var commentsHtml = renderCommentsDyn(m.comments, m, openComments);
+
+      return '<article class="' + rowCls + '" id="' + esc(domId) + '" data-chat-kind="' + esc(formatChatKind(chatKind)) + '">' + avHtml + '<div class="msg-col"><div class="msg-bubble">' + hdr + savedHtml + fwd + rpl + mediaHtml + textHtml + reactHtml + ftr + '</div>' + markupHtml + commentsHtml + '</div></article>';
     }
 
     function renderWindow() {
@@ -2822,6 +3580,7 @@ function buildDynamicRendererJs(): string {
         if (state.mediaOnly && !m.media) continue;
         if (state.sender && m.senderKey !== state.sender) continue;
         if (state.topic && String(m.topicId == null ? '' : m.topicId) !== state.topic) continue;
+        if (state.source && String(m.savedPeerId == null ? '' : m.savedPeerId) !== state.source) continue;
         if (state.query && searchHaystacks[i].indexOf(state.query) === -1) continue;
         filteredIndices.push(i);
       }
@@ -2932,6 +3691,7 @@ export async function writeExportHtml(
   const fallbackSenderNames = new Map<string, string>()
   const fallbackSenderSelf = new Set<string>()
   const topicMsgCounts = new Map<number, number>()
+  const savedSourceMap = new Map<number, { id: number; name: string; count: number }>()
   const messageLookup = new Map<string, ExportedMessage>()
   const photoIndexMap = new Map<string, number>()
   const lightboxPhotos: LightboxPhotoItem[] = []
@@ -2939,6 +3699,7 @@ export async function writeExportHtml(
   let ownerMessages = 0
   let mediaCount = 0
   let migratedMessages = 0
+  let totalComments = 0
 
   for (const msg of messages) {
     messageLookup.set(`${msg.sourceChatId}:${msg.id}`, msg)
@@ -2948,6 +3709,25 @@ export async function writeExportHtml(
     }
     if (msg.media) mediaCount += 1
     if (msg.isFromMigratedGroup) migratedMessages += 1
+    if (msg.comments && msg.comments.length > 0) {
+      totalComments += msg.comments.length
+    }
+    if (msg.savedPeerId !== null && msg.savedPeerId !== undefined) {
+      const existingSource = savedSourceMap.get(msg.savedPeerId)
+      const cleanedName = msg.savedPeerName?.replace(/\r?\n/g, ' ').trim() || ''
+      if (existingSource) {
+        existingSource.count += 1
+        if (cleanedName && existingSource.name === `Chat ${msg.savedPeerId}`) {
+          existingSource.name = cleanedName
+        }
+      } else {
+        savedSourceMap.set(msg.savedPeerId, {
+          id: msg.savedPeerId,
+          name: cleanedName || `Chat ${msg.savedPeerId}`,
+          count: 1,
+        })
+      }
+    }
     if (!msg.isService) {
       senderMsgCounts.set(
         msg.senderKey,
@@ -2964,24 +3744,50 @@ export async function writeExportHtml(
       )
     }
 
-    if (
-      !isDynamicMode &&
-      !msg.isService &&
-      msg.media?.type === 'photo' &&
-      msg.media.downloadStatus === 'downloaded'
-    ) {
-      const rel = toRelativeMediaUrl(msg.media.localPath)
-      if (rel) {
-        const domId = `msg-${msg.sourceChatId}-${msg.id}`
-        const s = senders[msg.senderKey]
-        photoIndexMap.set(domId, lightboxPhotos.length)
-        lightboxPhotos.push({
-          src: rel,
-          caption: msg.text,
-          sender: s?.displayName || msg.senderName || 'Unknown',
-          date: `${extractIsoDate(msg).replace('T', ' ').slice(0, 19)} UTC`,
-          msgDomId: domId,
-        })
+    if (!isDynamicMode) {
+      if (
+        !msg.isService &&
+        msg.media?.type === 'photo' &&
+        msg.media.downloadStatus === 'downloaded'
+      ) {
+        const rel = toRelativeMediaUrl(msg.media.localPath)
+        if (rel) {
+          const domId = `msg-${msg.sourceChatId}-${msg.id}`
+          const s = senders[msg.senderKey]
+          photoIndexMap.set(domId, lightboxPhotos.length)
+          lightboxPhotos.push({
+            src: rel,
+            caption: msg.text,
+            sender: s?.displayName || msg.senderName || 'Unknown',
+            date: `${extractIsoDate(msg).replace('T', ' ').slice(0, 19)} UTC`,
+            msgDomId: domId,
+          })
+        }
+      }
+
+      if (msg.comments && msg.comments.length > 0) {
+        for (const c of msg.comments) {
+          if (
+            c.isService ||
+            c.media?.type !== 'photo' ||
+            c.media.downloadStatus !== 'downloaded'
+          ) {
+            continue
+          }
+          const cRel = toRelativeMediaUrl(c.media.localPath)
+          if (cRel) {
+            const cDomId = `comment-${msg.sourceChatId}-${msg.id}-${c.sourceChatId}-${c.id}`
+            const cs = senders[c.senderKey]
+            photoIndexMap.set(cDomId, lightboxPhotos.length)
+            lightboxPhotos.push({
+              src: cRel,
+              caption: c.text,
+              sender: cs?.displayName || c.senderName || 'Unknown',
+              date: `${extractIsoDate(c).replace('T', ' ').slice(0, 19)} UTC`,
+              msgDomId: cDomId,
+            })
+          }
+        }
       }
     }
   }
@@ -3021,35 +3827,130 @@ export async function writeExportHtml(
     return a.id - b.id
   })
 
+  const sortedSavedSources = Array.from(savedSourceMap.values()).sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count
+    return a.name.localeCompare(b.name)
+  })
+
   // Header HTML
-  const groupAvatarHtml = renderAvatarHtml(
-    chat.avatarPath,
-    chat.title,
-    `chat:${chat.id}`,
-    'avatar-lg',
-  )
+  const displayTitle =
+    chat.title || (chat.kind === 'saved' ? 'Saved Messages' : `Chat ${chat.id}`)
+  const groupAvatarHtml =
+    chat.kind === 'saved' && !chat.avatarPath
+      ? renderSavedMessagesAvatarHtml('avatar-lg')
+      : renderAvatarHtml(
+          chat.avatarPath,
+          displayTitle,
+          `chat:${chat.id}`,
+          'avatar-lg',
+        )
+
   const metaItems: string[] = []
   if (chat.username) metaItems.push(`@${chat.username}`)
+  const formattedPhone = formatPhoneNumber(chat.phoneNumber)
+  if (formattedPhone) {
+    metaItems.push(formattedPhone)
+  }
   if (chat.membersCount !== null) {
-    metaItems.push(`${chat.membersCount.toLocaleString('en-US')} members`)
+    const unit =
+      chat.kind === 'channel'
+        ? chat.membersCount === 1
+          ? 'subscriber'
+          : 'subscribers'
+        : chat.membersCount === 1
+          ? 'member'
+          : 'members'
+    metaItems.push(`${chat.membersCount.toLocaleString('en-US')} ${unit}`)
   }
   metaItems.push(`Exported ${exportedAt.slice(0, 10)}`)
 
   const extraBadges: string[] = []
-  if (chat.isVerified) extraBadges.push('<span class="mini-badge">Verified</span>')
-  if (chat.isArchived) extraBadges.push('<span class="mini-badge">Archived</span>')
+  if (chat.isVerified) {
+    extraBadges.push('<span class="mini-badge badge-verified">Verified</span>')
+  }
+  if (chat.isBot && chat.kind !== 'bot') {
+    extraBadges.push('<span class="mini-badge">Bot</span>')
+  }
+  if (chat.isSupport) {
+    extraBadges.push('<span class="mini-badge">Support</span>')
+  }
+  if (chat.isPremium) {
+    extraBadges.push('<span class="mini-badge">Premium</span>')
+  }
+  if (chat.isDeleted) {
+    extraBadges.push('<span class="mini-badge">Deleted Account</span>')
+  }
+  if (chat.isArchived) {
+    extraBadges.push('<span class="mini-badge">Archived</span>')
+  }
+  if (chat.hasContentProtection) {
+    extraBadges.push('<span class="mini-badge">Protected Content</span>')
+  }
+  if (chat.kind === 'channel' && chat.linkedChat) {
+    const linkedUser = chat.linkedChat.username
+      ? ` (@${chat.linkedChat.username})`
+      : ''
+    extraBadges.push(
+      `<span class="mini-badge badge-linked" title="Linked discussion group">💬 Discussion: ${escapeHtml(chat.linkedChat.title)}${escapeHtml(linkedUser)}</span>`,
+    )
+  }
 
   const descHtml =
     chat.description && chat.description.trim().length > 0
       ? `<p class="chat-desc">${escapeHtml(chat.description.trim())}</p>`
       : ''
 
-  const statsItems = [
-    `<span class="stat-item"><strong>${messages.length.toLocaleString('en-US')}</strong> messages</span>`,
-    `<span class="stat-item"><strong>${uniqueSenderCount.toLocaleString('en-US')}</strong> members</span>`,
-    `<span class="stat-item"><strong>${mediaCount.toLocaleString('en-US')}</strong> media</span>`,
-    `<span class="stat-item"><strong>${ownerMessages.toLocaleString('en-US')}</strong> by you</span>`,
+  const statsItems: string[] = [
+    `<span class="stat-item"><strong>${messages.length.toLocaleString('en-US')}</strong> ${chat.kind === 'channel' ? (messages.length === 1 ? 'post' : 'posts') : 'messages'}</span>`,
   ]
+  if (chat.kind === 'channel') {
+    if (chat.membersCount !== null) {
+      statsItems.push(
+        `<span class="stat-item"><strong>${chat.membersCount.toLocaleString('en-US')}</strong> ${chat.membersCount === 1 ? 'subscriber' : 'subscribers'}</span>`,
+      )
+    } else {
+      statsItems.push(
+        `<span class="stat-item"><strong>${uniqueSenderCount.toLocaleString('en-US')}</strong> authors</span>`,
+      )
+    }
+  } else if (chat.kind === 'private' || chat.kind === 'bot') {
+    const dmParticipants =
+      senderMsgCounts.size > 0
+        ? senderMsgCounts.size
+        : Math.min(2, Object.keys(senders).length)
+    statsItems.push(
+      `<span class="stat-item"><strong>${dmParticipants.toLocaleString('en-US')}</strong> participants</span>`,
+    )
+  } else if (chat.kind === 'monoforum') {
+    const monoforumParticipants =
+      senderMsgCounts.size > 0 ? senderMsgCounts.size : uniqueSenderCount
+    statsItems.push(
+      `<span class="stat-item"><strong>${monoforumParticipants.toLocaleString('en-US')}</strong> participants</span>`,
+    )
+  } else if (chat.kind === 'saved') {
+    if (sortedSavedSources.length > 0) {
+      statsItems.push(
+        `<span class="stat-item"><strong>${sortedSavedSources.length.toLocaleString('en-US')}</strong> ${sortedSavedSources.length === 1 ? 'source' : 'sources'}</span>`,
+      )
+    }
+  } else {
+    statsItems.push(
+      `<span class="stat-item"><strong>${uniqueSenderCount.toLocaleString('en-US')}</strong> members</span>`,
+    )
+  }
+  if (totalComments > 0) {
+    statsItems.push(
+      `<span class="stat-item stat-comments"><strong>${totalComments.toLocaleString('en-US')}</strong> ${totalComments === 1 ? 'comment' : 'comments'}</span>`,
+    )
+  }
+  statsItems.push(
+    `<span class="stat-item"><strong>${mediaCount.toLocaleString('en-US')}</strong> media</span>`,
+  )
+  if (chat.kind !== 'saved' && (chat.kind !== 'channel' || ownerMessages > 0)) {
+    statsItems.push(
+      `<span class="stat-item"><strong>${ownerMessages.toLocaleString('en-US')}</strong> by you</span>`,
+    )
+  }
   if (migratedMessages > 0) {
     statsItems.push(
       `<span class="stat-item"><strong>${migratedMessages.toLocaleString('en-US')}</strong> migrated</span>`,
@@ -3063,7 +3964,12 @@ export async function writeExportHtml(
     })
     .join('')
 
-  const topicSelectHtml =
+  const showSourceFilter =
+    sortedTopics.length === 0 &&
+    (chat.kind === 'saved' || chat.kind === 'monoforum') &&
+    sortedSavedSources.length > 1
+
+  const topicOrSourceSelectHtml =
     sortedTopics.length > 0
       ? `<select id="topic-filter" class="filter-select" aria-label="Filter by topic"><option value="">All topics (${sortedTopics.length})</option>${sortedTopics
           .map((t) => {
@@ -3071,7 +3977,14 @@ export async function writeExportHtml(
             return `<option value="${t.id}">${escapeHtml(t.title)} (${cnt.toLocaleString('en-US')})</option>`
           })
           .join('')}</select>`
-      : ''
+      : showSourceFilter
+        ? `<select id="source-filter" class="filter-select" aria-label="Filter by source chat"><option value="">All sources (${sortedSavedSources.length})</option>${sortedSavedSources
+            .map(
+              (src) =>
+                `<option value="${src.id}">${escapeHtml(src.name)} (${src.count.toLocaleString('en-US')})</option>`,
+            )
+            .join('')}</select>`
+        : ''
 
   const topicPillsHtml =
     sortedTopics.length > 0
@@ -3098,7 +4011,7 @@ export async function writeExportHtml(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${escapeHtml(chat.title)} — Telegram Export</title>
+<title>${escapeHtml(displayTitle)} — Telegram Export</title>
 <style>
 ${buildStylesheet()}
 </style>
@@ -3110,8 +4023,8 @@ ${buildStylesheet()}
       ${groupAvatarHtml}
       <div class="header-main">
         <div class="header-title-row">
-          <h1 class="chat-title">${escapeHtml(chat.title)}</h1>
-          <span class="kind-badge">${escapeHtml(formatGroupKind(chat.kind))}</span>
+          <h1 class="chat-title">${escapeHtml(displayTitle)}</h1>
+          <span class="kind-badge kind-${escapeHtml(chat.kind)}">${escapeHtml(formatChatKind(chat.kind))}</span>
           ${extraBadges.join(' ')}
         </div>
         <div class="header-meta">${metaItems.map((m) => `<span>${escapeHtml(m)}</span>`).join('')}</div>
@@ -3125,14 +4038,14 @@ ${buildStylesheet()}
   <section class="toolbar" aria-label="Filters and navigation">
     <div class="toolbar-row">
       <div class="search-box">
-        <input id="search-input" class="search-input" type="search" placeholder="Search messages &amp; senders..." autocomplete="off">
+        <input id="search-input" class="search-input" type="search" placeholder="Search messages, comments &amp; senders..." autocomplete="off">
         <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
       </div>
       <select id="sender-filter" class="filter-select" aria-label="Filter by sender">
         <option value="">All senders (${sortedSenders.length})</option>
         ${senderOptionsHtml}
       </select>
-      ${topicSelectHtml}
+      ${topicOrSourceSelectHtml}
       <button type="button" id="toggle-self" class="tool-chip">My messages only</button>
       <button type="button" id="toggle-media" class="tool-chip">Media only</button>
       <button type="button" id="reset-filters" class="tool-chip" style="display:none">Reset</button>
@@ -3210,7 +4123,7 @@ ${buildStylesheet()}
       )
     } else {
       // Stream large dataset safely to avoid huge single-string memory allocations
-      const metaPrefix = `{"chatId":${safeJsonForScript(chat.id)},"topics":${safeJsonForScript(topics)},"senders":${safeJsonForScript(senders)},"messages":[`
+      const metaPrefix = `{"chatId":${safeJsonForScript(chat.id)},"chatKind":${safeJsonForScript(chat.kind)},"chatAvatarPath":${safeJsonForScript(chat.avatarPath)},"topics":${safeJsonForScript(topics)},"senders":${safeJsonForScript(senders)},"messages":[`
       await writeChunk(
         stream,
         `<script id="export-data" type="application/json">${metaPrefix}`,

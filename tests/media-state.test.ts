@@ -8,7 +8,15 @@ import {
   type Message,
 } from '@mtcute/node'
 import {
+  ALL_CHAT_KINDS,
+  EXPORT_SCHEMA_VERSION,
+  type ChatKind,
+} from '../src/export/schema.js'
+import {
+  CHAT_TYPE_SUBDIRS,
   createInitialState,
+  getChatOutputDir,
+  getChatTypeSubdir,
   getGroupOutputDir,
   loadExportState,
   recordExportedMessageId,
@@ -79,12 +87,79 @@ describe('state helpers & path sanitization', () => {
     expect(clamped).toBe('abc')
   })
 
-  it('computes deterministic group output directory', () => {
-    const out = getGroupOutputDir(tempDir, {
+  it('maps all 9 ChatKinds to deterministic CHAT_TYPE_SUBDIRS via getChatTypeSubdir', () => {
+    const expected: Record<ChatKind, string> = {
+      private: 'private',
+      saved: 'saved',
+      bot: 'bots',
+      channel: 'channels',
+      group: 'groups',
+      supergroup: 'groups',
+      forum: 'groups',
+      gigagroup: 'groups',
+      monoforum: 'monoforums',
+    }
+
+    expect(Object.keys(CHAT_TYPE_SUBDIRS).sort()).toEqual([...ALL_CHAT_KINDS].sort())
+    for (const kind of ALL_CHAT_KINDS) {
+      expect(CHAT_TYPE_SUBDIRS[kind]).toBe(expected[kind])
+      expect(getChatTypeSubdir(kind)).toBe(expected[kind])
+    }
+  })
+
+  it('computes deterministic chat output directory (organized by type by default, --flat, and legacy flat when kind omitted)', () => {
+    const root = path.resolve(tempDir)
+    expect(getChatOutputDir).toBe(getGroupOutputDir)
+
+    // Legacy flat layout when kind is omitted (even if organizeByType is true or omitted)
+    const legacyFlat = getGroupOutputDir(tempDir, {
       id: -100998877,
       title: 'Team / Dev: Core*Chat',
     })
-    expect(out).toBe(path.join(path.resolve(tempDir), 'Team_Dev_CoreChat_-100998877'))
+    expect(legacyFlat).toBe(path.join(root, 'Team_Dev_CoreChat_-100998877'))
+    expect(
+      getChatOutputDir(
+        tempDir,
+        { id: -100998877, title: 'Team / Dev: Core*Chat' },
+        { organizeByType: true },
+      ),
+    ).toBe(path.join(root, 'Team_Dev_CoreChat_-100998877'))
+
+    // Default organized-by-type when kind is provided across all 9 kinds
+    const kindCases: Array<{ kind: ChatKind; subdir: string; id: number; title: string }> = [
+      { kind: 'private', subdir: 'private', id: 1001, title: 'Alice' },
+      { kind: 'saved', subdir: 'saved', id: 1000, title: 'Saved Messages' },
+      { kind: 'bot', subdir: 'bots', id: 2001, title: 'Helper Bot' },
+      { kind: 'channel', subdir: 'channels', id: -10011, title: 'News' },
+      { kind: 'group', subdir: 'groups', id: -501, title: 'Basic Group' },
+      { kind: 'supergroup', subdir: 'groups', id: -10012, title: 'Super Group' },
+      { kind: 'forum', subdir: 'groups', id: -10013, title: 'Forum Chat' },
+      { kind: 'gigagroup', subdir: 'groups', id: -10014, title: 'Giga Chat' },
+      { kind: 'monoforum', subdir: 'monoforums', id: -10015, title: 'Channel DMs' },
+    ]
+    for (const tc of kindCases) {
+      const organized = getChatOutputDir(tempDir, {
+        id: tc.id,
+        title: tc.title,
+        kind: tc.kind,
+      })
+      expect(organized).toBe(
+        path.join(root, tc.subdir, `${sanitizePathSegment(tc.title, 48)}_${tc.id}`),
+      )
+
+      // --flat (organizeByType: false) places directly under outRoot
+      const flat = getGroupOutputDir(
+        tempDir,
+        { id: tc.id, title: tc.title, kind: tc.kind },
+        { organizeByType: false },
+      )
+      expect(flat).toBe(
+        path.join(root, `${sanitizePathSegment(tc.title, 48)}_${tc.id}`),
+      )
+    }
+
+    // createInitialState uses current EXPORT_SCHEMA_VERSION
+    expect(createInitialState(-1001).schemaVersion).toBe(EXPORT_SCHEMA_VERSION)
   })
 
   it('loads, saves atomically, and validates checkpoint state', async () => {
@@ -194,6 +269,10 @@ describe('media path & extension helpers', () => {
     expect(
       buildMediaRelativePath('photo', 1234, 'ab12cd34', null, 'image/jpeg', true),
     ).toBe('media/photos/mig_msg_1234_ab12cd34.jpg')
+
+    expect(
+      buildMediaRelativePath('photo', 1234, 'ab12cd34', null, 'image/jpeg', false, true),
+    ).toBe('media/photos/cmt_msg_1234_ab12cd34.jpg')
 
     expect(
       buildMediaRelativePath('document', 42, null, 'notes.txt', 'text/plain', true),

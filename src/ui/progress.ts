@@ -50,11 +50,12 @@ export function formatDuration(ms: number): string {
 }
 
 const PHASE_LABELS: Record<string, string> = {
-  metadata: 'Fetching group details',
+  metadata: 'Fetching chat details',
   topics: 'Fetching forum topics',
   members: 'Fetching member directory',
   messages: 'Exporting messages',
   migrated_messages: 'Exporting pre-migration history',
+  comments: 'Fetching comments',
   media: 'Downloading media',
   avatars: 'Downloading avatars',
   writers: 'Writing export files',
@@ -94,6 +95,8 @@ export class CliProgressReporter {
     bytesDownloaded: 0,
   }
   private lastNonTtyLoggedMessages = 0
+  private loggedMessagesPhase = false
+  private loggedCommentsPhase = false
   private lastTtyRenderAt = 0
   private floodWaitTimer: ReturnType<typeof setInterval> | null = null
 
@@ -124,10 +127,25 @@ export class CliProgressReporter {
           return
         }
         const label = PHASE_LABELS[event.phase] ?? event.phase
-        const text = event.detail ? `${label}: ${event.detail}` : label
+        const text = event.detail
+          ? event.phase === 'comments'
+            ? `${label} (${event.detail})`
+            : `${label}: ${event.detail}`
+          : label
         if (this.isTTY) {
           this.renderStatusLine(`  ${text}...`, true)
         } else {
+          if (event.phase === 'comments') {
+            if (this.loggedCommentsPhase) {
+              return
+            }
+            this.loggedCommentsPhase = true
+          } else if (event.phase === 'messages') {
+            if (!event.detail && this.loggedMessagesPhase) {
+              return
+            }
+            this.loggedMessagesPhase = true
+          }
           this.writeLine(`  [${event.phase}] ${text}`)
         }
         break
@@ -135,6 +153,10 @@ export class CliProgressReporter {
 
       case 'messages_progress': {
         this.stopFloodWaitTimer()
+        if (this.currentPhase === 'comments' || !this.currentPhase) {
+          this.currentPhase = 'messages'
+          this.currentPhaseDetail = undefined
+        }
         this.fetchedMessages = event.fetchedCount
         this.migratedMessages = event.migratedCount
         this.currentDate = event.currentDate
@@ -205,8 +227,13 @@ export class CliProgressReporter {
         const parts = [
           `${s.totalMessages.toLocaleString('en-US')} msgs`,
           `${s.ownerMessages.toLocaleString('en-US')} yours`,
-          `${s.mediaDownloaded.toLocaleString('en-US')} media (${formatBytes(s.bytesDownloaded)})`,
         ]
+        if ((s.commentsCount ?? 0) > 0) {
+          parts.push(`${(s.commentsCount ?? 0).toLocaleString('en-US')} comments`)
+        }
+        parts.push(
+          `${s.mediaDownloaded.toLocaleString('en-US')} media (${formatBytes(s.bytesDownloaded)})`,
+        )
         if (s.mediaDeduplicated > 0) {
           parts.push(`${s.mediaDeduplicated.toLocaleString('en-US')} dedup`)
         }
@@ -224,22 +251,38 @@ export class CliProgressReporter {
     this.clearStatusLine()
 
     if (results.length === 0) {
-      this.writeLine('\nNo groups were exported.')
+      this.writeLine('\nNo chats were exported.')
       return
     }
 
     this.writeLine('\nExport Summary')
     this.writeLine('==============')
 
-    const headers = ['Group', 'Status', 'Messages', 'Yours', 'Media (dl/dedup/fail)', 'Size', 'Formats', 'Output']
+    const hasComments = results.some((r) => (r.stats.commentsCount ?? 0) > 0)
+    const headers = [
+      'Chat',
+      'Type',
+      'Status',
+      'Messages',
+      ...(hasComments ? ['Comments'] : []),
+      'Yours',
+      'Media (dl/dedup/fail)',
+      'Size',
+      'Formats',
+      'Output',
+    ]
+    const numericHeaders = new Set(['Messages', 'Comments', 'Yours', 'Size'])
+
     const rows = results.map((r) => {
       const s = r.stats
       const status = r.interrupted ? 'PARTIAL' : 'OK'
       const mediaCol = `${s.mediaDownloaded}/${s.mediaDeduplicated}/${s.mediaFailed}`
       return [
         truncate(r.chat.title, 28),
+        r.chat.kind,
         status,
         s.totalMessages.toLocaleString('en-US'),
+        ...(hasComments ? [(s.commentsCount ?? 0).toLocaleString('en-US')] : []),
         s.ownerMessages.toLocaleString('en-US'),
         mediaCol,
         formatBytes(s.bytesDownloaded),
@@ -261,8 +304,8 @@ export class CliProgressReporter {
       cols
         .map((cell, idx) => {
           const width = colWidths[idx] ?? cell.length
-          const isNumeric = idx === 2 || idx === 3 || idx === 5
-          return isNumeric ? cell.padStart(width) : cell.padEnd(width)
+          const header = headers[idx] ?? ''
+          return numericHeaders.has(header) ? cell.padStart(width) : cell.padEnd(width)
         })
         .join('  ')
 
@@ -273,6 +316,7 @@ export class CliProgressReporter {
     }
 
     const totalMessages = results.reduce((sum, r) => sum + r.stats.totalMessages, 0)
+    const totalComments = results.reduce((sum, r) => sum + (r.stats.commentsCount ?? 0), 0)
     const totalOwner = results.reduce((sum, r) => sum + r.stats.ownerMessages, 0)
     const totalDownloaded = results.reduce((sum, r) => sum + r.stats.mediaDownloaded, 0)
     const totalDedup = results.reduce((sum, r) => sum + r.stats.mediaDeduplicated, 0)
@@ -281,9 +325,12 @@ export class CliProgressReporter {
     const totalDurationMs = results.reduce((sum, r) => sum + r.stats.durationMs, 0)
     const anyInterrupted = results.some((r) => r.interrupted)
 
+    const commentsSummary =
+      totalComments > 0 ? ` · ${totalComments.toLocaleString('en-US')} comments` : ''
+
     this.writeLine('')
     this.writeLine(
-      `Total: ${results.length} group(s) · ${totalMessages.toLocaleString('en-US')} messages (${totalOwner.toLocaleString('en-US')} yours) · ` +
+      `Total: ${results.length} chat(s) · ${totalMessages.toLocaleString('en-US')} messages (${totalOwner.toLocaleString('en-US')} yours)${commentsSummary} · ` +
         `${totalDownloaded.toLocaleString('en-US')} media (${totalDedup.toLocaleString('en-US')} dedup, ${totalFailed.toLocaleString('en-US')} failed) · ` +
         `${formatBytes(totalBytes)} · ${formatDuration(totalDurationMs)}`,
     )
@@ -308,6 +355,8 @@ export class CliProgressReporter {
     this.migratedMessages = 0
     this.currentDate = undefined
     this.lastNonTtyLoggedMessages = 0
+    this.loggedMessagesPhase = false
+    this.loggedCommentsPhase = false
     this.media = {
       downloaded: 0,
       deduplicated: 0,

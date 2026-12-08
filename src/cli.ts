@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import { Command, CommanderError } from 'commander'
+import type { TelegramClient } from '@mtcute/node'
 import { validateApiHash, validateApiId } from './config/credentials.js'
 import { DEFAULT_PROFILE, getProfilePaths } from './config/paths.js'
-import { exportGroups, renderExistingExport } from './export/runner.js'
+import { exportChats, renderExistingExport } from './export/runner.js'
 import {
+  ALL_CHAT_KINDS,
   EXPORTER_VERSION,
-  type DiscoveredGroup,
+  GROUP_CHAT_KINDS,
+  type ChatKind,
+  type DiscoveredChat,
   type ExportOptions,
-  type GroupKind,
 } from './export/schema.js'
 import {
   connectExistingSession,
@@ -17,17 +20,18 @@ import {
   logoutSession,
 } from './telegram/auth.js'
 import { destroyClientSafely } from './telegram/client.js'
-import { discoverGroups } from './telegram/groups.js'
+import { discoverChats, resolveChatOutsideDialogs } from './telegram/groups.js'
 import { CliProgressReporter } from './ui/progress.js'
 import {
+  KIND_LABELS,
   parseByteSize,
+  parseChannelCommentsMode,
+  parseChatTypeFilters,
   parseFormats,
   parseMediaTypes,
   promptExportOptions,
-  promptSelectGroups,
+  promptSelectChats,
 } from './ui/prompts.js'
-
-const VALID_TYPE_FILTERS = new Set<string>(['all', 'group', 'supergroup', 'forum', 'gigagroup'])
 
 interface GlobalCliOptions {
   profile?: string
@@ -46,16 +50,6 @@ function parseGlobalOptions(raw: GlobalCliOptions): ParsedGlobalOptions {
   const apiId = raw.apiId !== undefined ? validateApiId(raw.apiId) : undefined
   const apiHash = raw.apiHash !== undefined ? validateApiHash(raw.apiHash) : undefined
   return { profile, apiId, apiHash }
-}
-
-function parseTypeFilter(raw: string): GroupKind | 'all' {
-  const normalized = raw.trim().toLowerCase()
-  if (!VALID_TYPE_FILTERS.has(normalized)) {
-    throw new Error(
-      `Invalid group type "${raw}". Valid values: all, group, supergroup, forum, gigagroup.`,
-    )
-  }
-  return normalized as GroupKind | 'all'
 }
 
 function parseDateFlag(raw: string, bound: 'from' | 'to'): Date {
@@ -87,47 +81,88 @@ function parseConcurrency(raw: string): number {
   return parsed
 }
 
-function matchGroupsBySelector(
-  discovered: DiscoveredGroup[],
+async function resolveChatsBySelector(
+  client: TelegramClient,
+  discovered: DiscoveredChat[],
   rawChats: string,
-): DiscoveredGroup[] {
+  opts: {
+    selfId: number
+    onFloodWait?: (seconds: number, attempt: number, reason: string) => void
+  },
+): Promise<DiscoveredChat[]> {
   const tokens = rawChats
     .split(',')
     .map((t) => t.trim())
     .filter((t) => t.length > 0)
 
   if (tokens.length === 0) {
-    throw new Error('--chats requires at least one chat ID or @username.')
+    throw new Error('--chats requires at least one chat ID, @username, +phone number, or "me".')
   }
 
-  const selected: DiscoveredGroup[] = []
+  const selected: DiscoveredChat[] = []
   const seenIds = new Set<number>()
   const unmatched: string[] = []
 
   for (const token of tokens) {
     const lower = token.toLowerCase()
-    const cleanHandle = lower.startsWith('@') ? lower.slice(1) : lower
+    const tmeMatch = /^(?:https?:\/\/)?t\.me\/([a-z0-9_]{3,})\/?$/i.exec(lower)
+    const cleanHandle = tmeMatch?.[1]
+      ? tmeMatch[1]
+      : lower.startsWith('@')
+        ? lower.slice(1)
+        : lower
+    const isSelfAlias = lower === 'me' || lower === 'self'
     const isNumeric = /^-?\d+$/.test(token)
+    const phoneDigits = token.replace(/[\s\-()]/g, '').replace(/^\+/, '')
+    const isPhone = token.startsWith('+') && /^\d{6,20}$/.test(phoneDigits)
 
-    let match: DiscoveredGroup | undefined
+    let match: DiscoveredChat | undefined
 
-    if (isNumeric) {
-      match = discovered.find((g) => String(g.id) === token)
+    if (isSelfAlias) {
+      match = discovered.find(
+        (c) => c.kind === 'saved' || c.isSelf === true || c.id === opts.selfId,
+      )
+    }
+
+    if (!match && isNumeric) {
+      match = discovered.find((c) => String(c.id) === token)
       if (!match && !token.startsWith('-')) {
         match = discovered.find(
-          (g) => String(g.id) === `-100${token}` || String(g.id) === `-${token}`,
+          (c) => String(c.id) === `-100${token}` || String(c.id) === `-${token}`,
         )
       }
     }
 
-    if (!match) {
+    if (!match && isPhone) {
       match = discovered.find(
-        (g) => g.username !== null && g.username.toLowerCase() === cleanHandle,
+        (c) =>
+          Boolean(c.phoneNumber) &&
+          c.phoneNumber!.replace(/[\s\-()]/g, '').replace(/^\+/, '') === phoneDigits,
       )
     }
 
+    if (!match && !isSelfAlias && !isPhone) {
+      match = discovered.find(
+        (c) => c.username !== null && c.username.toLowerCase() === cleanHandle,
+      )
+    }
+
+    if (!match && !isSelfAlias && !isPhone && !token.startsWith('@')) {
+      match = discovered.find((c) => c.title.toLowerCase() === lower)
+    }
+
     if (!match) {
-      match = discovered.find((g) => g.title.toLowerCase() === lower)
+      const lookupToken = isPhone ? `+${phoneDigits}` : token
+      const resolved = await resolveChatOutsideDialogs(client, lookupToken, {
+        selfId: opts.selfId,
+        onFloodWait: opts.onFloodWait,
+      })
+      if (resolved) {
+        match = resolved
+        console.log(
+          `  Resolved "${token}" outside dialogs -> [${KIND_LABELS[resolved.kind]}] ${resolved.title} (id: ${resolved.id})`,
+        )
+      }
     }
 
     if (!match) {
@@ -143,35 +178,29 @@ function matchGroupsBySelector(
 
   if (unmatched.length > 0) {
     throw new Error(
-      `Could not find group chat(s): ${unmatched.join(', ')}. Run "tg-export list" to view available group IDs and @usernames.`,
+      `Could not find or resolve chat(s): ${unmatched.join(', ')}. Run "tg-export list" to view available dialogs, or pass a valid chat ID, @username, +phone number, or "me".`,
     )
   }
 
   return selected
 }
 
-function printGroupListTable(groups: DiscoveredGroup[]): void {
-  if (groups.length === 0) {
-    console.log('No matching group chats found.')
+function printChatListTable(chats: DiscoveredChat[]): void {
+  if (chats.length === 0) {
+    console.log('No matching chats found.')
     return
   }
 
-  const headers = ['#', 'Type', 'Title', 'Username', 'Chat ID', 'Members', 'Flags']
-  const rows = groups.map((g, idx) => {
-    const flags: string[] = []
-    if (g.isPinned) flags.push('Pinned')
-    if (g.isArchived) flags.push('Archived')
-    if (g.hasContentProtection) flags.push('Protected')
-    return [
-      String(idx + 1),
-      g.kind,
-      g.title.length > 36 ? `${g.title.slice(0, 35)}…` : g.title,
-      g.username ? `@${g.username}` : '-',
-      String(g.id),
-      g.membersCount !== null ? g.membersCount.toLocaleString('en-US') : '-',
-      flags.join(', ') || '-',
-    ]
-  })
+  const headers = ['#', 'ID', 'Type', 'Title', 'Username', 'Members/Subs', 'Archived']
+  const rows = chats.map((c, idx) => [
+    String(idx + 1),
+    String(c.id),
+    KIND_LABELS[c.kind],
+    c.title.length > 36 ? `${c.title.slice(0, 35)}…` : c.title,
+    c.username ? `@${c.username}` : '-',
+    c.membersCount !== null ? c.membersCount.toLocaleString('en-US') : '-',
+    c.isArchived ? 'Yes' : '-',
+  ])
 
   const widths = headers.map((h, i) => {
     let w = h.length
@@ -195,7 +224,16 @@ function printGroupListTable(groups: DiscoveredGroup[]): void {
   for (const row of rows) {
     console.log(formatRow(row))
   }
-  console.log(`\nTotal: ${groups.length} group chat(s)`)
+
+  const countsByKind = new Map<ChatKind, number>()
+  for (const chat of chats) {
+    countsByKind.set(chat.kind, (countsByKind.get(chat.kind) ?? 0) + 1)
+  }
+  const breakdown = ALL_CHAT_KINDS.filter((kind) => (countsByKind.get(kind) ?? 0) > 0)
+    .map((kind) => `${countsByKind.get(kind)!.toLocaleString('en-US')} ${kind}`)
+    .join(', ')
+
+  console.log(`\nTotal: ${chats.length.toLocaleString('en-US')} chat(s) (${breakdown})`)
 }
 
 function isInteractiveCancelError(err: unknown): boolean {
@@ -214,7 +252,7 @@ function buildProgram(): Command {
     .name('tg-export')
     .version(EXPORTER_VERSION)
     .description(
-      'Export Telegram group chats (groups, supergroups, forums, gigagroups) with all messages, members, avatars, and media.',
+      'Export Telegram chats of all types (private messages, Saved Messages, bots, channels, groups, supergroups, forums, gigagroups, and monoforums) with all messages, senders, avatars, and media.',
     )
     .option('--profile <name>', 'Account profile name', DEFAULT_PROFILE)
     .option('--api-id <id>', 'Telegram API ID (overrides env/saved credentials)')
@@ -276,21 +314,23 @@ function buildProgram(): Command {
   // list
   program
     .command('list')
-    .description('List available Telegram group chats (groups, supergroups, forums, gigagroups)')
+    .description(
+      'List available Telegram chats across all types (private, saved, bots, channels, groups, forums, monoforums)',
+    )
     .option(
-      '--type <kind>',
-      'Filter by group type (all, group, supergroup, forum, gigagroup)',
+      '--type <list>',
+      'Filter by chat type (all, groups, dms, users, channels, bots, monoforums, or comma-separated private,saved,bot,channel,group,supergroup,forum,gigagroup,monoforum)',
       'all',
     )
-    .option('--no-archived', 'Exclude archived group chats')
-    .option('--json', 'Output discovered groups as JSON')
+    .option('--no-archived', 'Exclude archived chats')
+    .option('--json', 'Output discovered chats as JSON')
     .action(
       async (
         opts: { type: string; archived: boolean; json?: boolean },
         cmd: Command,
       ) => {
         const globals = parseGlobalOptions(cmd.optsWithGlobals<GlobalCliOptions>())
-        const typeFilter = parseTypeFilter(opts.type)
+        const kinds = parseChatTypeFilters(opts.type)
         const isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY)
 
         const session = await ensureAuthenticated({
@@ -301,15 +341,16 @@ function buildProgram(): Command {
         })
 
         try {
-          const groups = await discoverGroups(session.client, {
+          const chats = await discoverChats(session.client, {
             includeArchived: opts.archived !== false,
-            typeFilter,
+            selfId: session.self.id,
+            kinds,
           })
 
           if (opts.json) {
-            console.log(JSON.stringify(groups, null, 2))
+            console.log(JSON.stringify(chats, null, 2))
           } else {
-            printGroupListTable(groups)
+            printChatListTable(chats)
           }
         } finally {
           await destroyClientSafely(session.client)
@@ -320,19 +361,41 @@ function buildProgram(): Command {
   // export (default command)
   program
     .command('export', { isDefault: true })
-    .description('Select and export one or more Telegram group chats with messages and media')
-    .option('--chats <ids>', 'Comma-separated chat IDs or @usernames to export')
-    .option('--all-groups', 'Export all discovered group chats')
+    .description(
+      'Select and export one or more Telegram chats (all types) with messages, comments, avatars, and media',
+    )
     .option(
-      '--type <kind>',
-      'Filter by group type (all, group, supergroup, forum, gigagroup)',
+      '--chats <targets>',
+      'Comma-separated chat IDs, @usernames, +phone numbers, or me/self (resolves outside dialogs too)',
+    )
+    .option(
+      '--all',
+      'Export EVERY accessible chat across all types (respects --type and --no-archived)',
+    )
+    .option(
+      '--export-everything',
+      'Alias for --all: export EVERY accessible chat across all types',
+    )
+    .option('--all-groups', 'Export all discovered group chats (group, supergroup, forum, gigagroup)')
+    .option(
+      '--type <list>',
+      'Filter by chat type (all, groups, dms, users, channels, bots, monoforums, or comma-separated private,saved,bot,channel,group,supergroup,forum,gigagroup,monoforum)',
       'all',
     )
-    .option('--no-archived', 'Exclude archived group chats')
+    .option('--no-archived', 'Exclude archived chats')
     .option('--out <dir>', 'Output root directory', './exports')
+    .option(
+      '--flat',
+      'Save exported chat folders directly under --out instead of organizing into per-type subfolders',
+    )
     .option('--format <list>', 'Output formats (jsonl,json,md,html or all)', 'jsonl,json')
+    .option(
+      '--channel-comments <mode>',
+      'How to export broadcast channel comments (none, inline, separate, both)',
+      'none',
+    )
     .option('--no-media', 'Skip downloading media attachments')
-    .option('--no-avatars', 'Skip downloading group and member profile avatars')
+    .option('--no-avatars', 'Skip downloading chat and sender profile avatars')
     .option(
       '--media-types <list>',
       'Only download specific media types (photo,video,voice,video_note,audio,animation,sticker,document)',
@@ -342,7 +405,7 @@ function buildProgram(): Command {
     .option('--to <date>', 'Only export messages on or before date (ISO 8601, e.g. 2025-12-31)')
     .option('--no-migrated', 'Do not fetch pre-migration basic-group history')
     .option('--takeout', 'Use a Telegram Takeout session for lower rate limits on large exports')
-    .option('--concurrency <n>', 'Concurrent media downloads per group', '3')
+    .option('--concurrency <n>', 'Concurrent media downloads per chat', '3')
     .option('--retry-failed', 'Retry previously failed media downloads recorded in state.json')
     .option('--full', 'Re-export from scratch, ignoring any prior checkpoint')
     .option('-y, --yes', 'Skip interactive export option confirmation prompts')
@@ -351,11 +414,15 @@ function buildProgram(): Command {
       async (
         opts: {
           chats?: string
+          all?: boolean
+          exportEverything?: boolean
           allGroups?: boolean
           type: string
           archived: boolean
           out: string
+          flat?: boolean
           format: string
+          channelComments: string
           media: boolean
           avatars: boolean
           mediaTypes?: string
@@ -373,8 +440,9 @@ function buildProgram(): Command {
         cmd: Command,
       ) => {
         const globals = parseGlobalOptions(cmd.optsWithGlobals<GlobalCliOptions>())
-        const typeFilter = parseTypeFilter(opts.type)
+        const explicitKinds = parseChatTypeFilters(opts.type)
         const formats = parseFormats(opts.format)
+        const channelComments = parseChannelCommentsMode(opts.channelComments)
         const mediaTypes = opts.mediaTypes ? parseMediaTypes(opts.mediaTypes) : null
         const maxMediaSizeBytes = opts.maxMediaSize ? parseByteSize(opts.maxMediaSize) : null
         const fromDate = opts.from ? parseDateFlag(opts.from, 'from') : null
@@ -383,6 +451,41 @@ function buildProgram(): Command {
           throw new Error('--from date must be earlier than or equal to --to date.')
         }
         const concurrency = parseConcurrency(opts.concurrency)
+        const exportAll = Boolean(opts.all || opts.exportEverything)
+
+        if (opts.chats && (exportAll || opts.allGroups)) {
+          throw new Error(
+            'Cannot combine --chats with --all, --export-everything, or --all-groups.',
+          )
+        }
+
+        if (exportAll && opts.allGroups) {
+          throw new Error(
+            'Cannot combine --all / --export-everything with --all-groups. Use --all (optionally with --type) or --all-groups alone.',
+          )
+        }
+
+        if (opts.chats && explicitKinds !== null) {
+          console.warn(
+            `Warning: --type "${opts.type}" is ignored when explicit --chats targets are provided.`,
+          )
+        }
+
+        let discoveryKinds: ChatKind[] | null = explicitKinds
+        if (opts.allGroups) {
+          if (explicitKinds === null) {
+            discoveryKinds = [...GROUP_CHAT_KINDS]
+          } else {
+            const groupKindSet = new Set<ChatKind>(GROUP_CHAT_KINDS)
+            discoveryKinds = explicitKinds.filter((kind) => groupKindSet.has(kind))
+            if (discoveryKinds.length === 0) {
+              throw new Error(
+                `--all-groups only exports group chats (${GROUP_CHAT_KINDS.join(', ')}), which conflicts with --type ${opts.type}. Use --all to export other chat types.`,
+              )
+            }
+          }
+        }
+
         const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY)
 
         const session = await ensureAuthenticated({
@@ -398,37 +501,47 @@ function buildProgram(): Command {
 
         try {
           console.log(`Connected as ${formatUserIdentity(session.self)}`)
-          console.log('Discovering Telegram group chats...')
+          console.log('Discovering Telegram chats...')
 
-          const discovered = await discoverGroups(session.client, {
+          const onFloodWait = (seconds: number, _attempt: number, reason: string): void => {
+            reporter.handleEvent({ type: 'flood_wait', seconds, reason })
+          }
+
+          const discovered = await discoverChats(session.client, {
             includeArchived: opts.archived !== false,
-            typeFilter,
-            onFloodWait: (seconds, _attempt, reason) => {
-              reporter.handleEvent({ type: 'flood_wait', seconds, reason })
-            },
+            selfId: session.self.id,
+            kinds: opts.chats ? null : discoveryKinds,
+            onFloodWait,
           })
 
-          if (discovered.length === 0) {
-            console.log('No matching group chats found.')
+          if (!opts.chats && discovered.length === 0) {
+            console.log('No matching chats found.')
             return
           }
 
-          let selectedGroups: DiscoveredGroup[]
-          const usedDirectSelector = Boolean(opts.allGroups || opts.chats)
+          let selectedChats: DiscoveredChat[]
 
-          if (opts.allGroups) {
-            selectedGroups = discovered
+          if (exportAll || opts.allGroups) {
+            selectedChats = discovered
+            console.log(
+              `Selected ${selectedChats.length.toLocaleString('en-US')} chat(s) for export.`,
+            )
           } else if (opts.chats) {
-            selectedGroups = matchGroupsBySelector(discovered, opts.chats)
+            selectedChats = await resolveChatsBySelector(session.client, discovered, opts.chats, {
+              selfId: session.self.id,
+              onFloodWait,
+            })
           } else {
             if (!isInteractive) {
               throw new Error(
-                'No chats specified in non-interactive mode. Provide --chats <ids> or --all-groups.',
+                'No chats specified in non-interactive mode. Provide --chats <targets>, --all, or --all-groups.',
               )
             }
-            selectedGroups = await promptSelectGroups(discovered)
-            if (selectedGroups.length === 0) {
-              console.log('No groups selected.')
+            selectedChats = await promptSelectChats(discovered, {
+              prefiltered: explicitKinds !== null,
+            })
+            if (selectedChats.length === 0) {
+              console.log('No chats selected.')
               return
             }
           }
@@ -448,10 +561,20 @@ function buildProgram(): Command {
             retryFailed: Boolean(opts.retryFailed),
             fullReexport: Boolean(opts.full),
             profile: session.profile,
+            organizeByType: !opts.flat,
+            channelComments,
           }
 
-          if (isInteractive && !opts.yes && !usedDirectSelector) {
-            exportOptions = await promptExportOptions(exportOptions)
+          const shouldPromptOptions =
+            isInteractive && !opts.yes && !opts.chats && !opts.allGroups
+
+          if (shouldPromptOptions) {
+            exportOptions = await promptExportOptions(exportOptions, {
+              hasChannels: selectedChats.some((c) => c.kind === 'channel'),
+              hasSupergroups: selectedChats.some(
+                (c) => c.kind === 'supergroup' || c.kind === 'forum' || c.kind === 'gigagroup',
+              ),
+            })
           }
 
           // Install graceful SIGINT / SIGTERM handler once prompts are complete
@@ -479,10 +602,10 @@ function buildProgram(): Command {
             process.off('SIGTERM', onSignal)
           }
 
-          const results = await exportGroups(
+          const results = await exportChats(
             session.client,
             session.self,
-            selectedGroups,
+            selectedChats,
             exportOptions,
             {
               onProgress: reporter.handleEvent,
