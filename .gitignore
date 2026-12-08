@@ -1,0 +1,11 @@
+node_modules/
+dist/
+exports/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.session
+*.session-journal
+.DS_Store
