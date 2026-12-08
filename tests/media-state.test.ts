@@ -610,13 +610,13 @@ describe('MediaDownloadManager', () => {
 
     // Wait until fs prep completes and withFloodWaitRetry invokes onFloodWait + schedules sleepWithAbort
     await floodWaitReached
-    // FLOOD_WAIT_2 -> waitSeconds = 2 + 1 = 3s
-    await vi.advanceTimersByTimeAsync(3500)
+    // FLOOD_WAIT_2 -> waitSeconds = 2 + 2 = 4s
+    await vi.advanceTimersByTimeAsync(4500)
     const res = await promise
 
     expect(res.status).toBe('downloaded')
     expect(downloadToFile).toHaveBeenCalledTimes(2)
-    expect(floodEvents).toEqual([{ seconds: 3, attempt: 1 }])
+    expect(floodEvents).toEqual([{ seconds: 4, attempt: 1 }])
   })
 
   it('downloads avatars, deduplicates them, and handles avatar errors gracefully', async () => {

@@ -1,10 +1,34 @@
 import { tl } from '@mtcute/node'
+import type { RateLimitBucketName } from '../export/schema.js'
+import type { TelegramRateLimiter } from './rate-limit.js'
 
 export interface RetryOptions {
   maxRetries?: number
   abortSignal?: AbortSignal
   onFloodWait?: (seconds: number, attempt: number, reason: string) => void
   onRetry?: (err: unknown, attempt: number, delayMs: number) => void
+  floodWaitBufferSeconds?: number
+  maxFloodWaitSeconds?: number
+  rateLimiter?: TelegramRateLimiter
+  bucket?: RateLimitBucketName
+  isTakeout?: boolean
+  middlewareHandledFloodWait?: boolean
+}
+
+function getAbortReason(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException('Aborted', 'AbortError')
+}
+
+function isSlowmodeWaitError(err: unknown): boolean {
+  if (tl.RpcError.is(err, 'SLOWMODE_WAIT_%d')) {
+    return true
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { text?: string; message?: string }
+    const text = rec.text ?? rec.message ?? ''
+    return /SLOWMODE_WAIT_\d+/.test(text)
+  }
+  return false
 }
 
 export function getFloodWaitSeconds(err: unknown): number | null {
@@ -20,7 +44,7 @@ export function getFloodWaitSeconds(err: unknown): number | null {
   if (err && typeof err === 'object') {
     const rec = err as { text?: string; seconds?: number; message?: string }
     const text = rec.text ?? rec.message ?? ''
-    const match = /FLOOD_(?:PREMIUM_)?WAIT_(\d+)/.exec(text)
+    const match = /(?:FLOOD_(?:PREMIUM_|TEST_PHONE_)?WAIT_|SLOWMODE_WAIT_)(\d+)/.exec(text)
     if (match?.[1]) {
       return Number(match[1])
     }
@@ -89,12 +113,12 @@ export function isTransientError(err: unknown): boolean {
 export async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return
   if (signal?.aborted) {
-    throw new Error('Aborted')
+    throw getAbortReason(signal)
   }
   await new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer)
-      reject(new Error('Aborted'))
+      reject(signal ? getAbortReason(signal) : new DOMException('Aborted', 'AbortError'))
     }
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort)
@@ -113,7 +137,7 @@ export async function withFloodWaitRetry<T>(
 
   while (true) {
     if (opts.abortSignal?.aborted) {
-      throw new Error('Aborted')
+      throw getAbortReason(opts.abortSignal)
     }
     try {
       return await fn()
@@ -123,12 +147,50 @@ export async function withFloodWaitRetry<T>(
       }
 
       const floodSeconds = getFloodWaitSeconds(err)
-      if (floodSeconds !== null && attempt < maxRetries) {
-        attempt++
-        const waitSeconds = floodSeconds + 1
-        opts.onFloodWait?.(waitSeconds, attempt, 'Telegram rate limit (FLOOD_WAIT)')
-        await sleepWithAbort(waitSeconds * 1000, opts.abortSignal)
-        continue
+      if (floodSeconds !== null) {
+        const buffer = Math.max(
+          0,
+          opts.floodWaitBufferSeconds ??
+            opts.rateLimiter?.config.floodWaitBufferSeconds ??
+            2,
+        )
+        const normalizedFloodSeconds =
+          Number.isFinite(floodSeconds) && floodSeconds > 0 ? Math.ceil(floodSeconds) : 1
+        const waitSeconds = normalizedFloodSeconds + buffer
+        const maxFloodWaitSeconds =
+          opts.maxFloodWaitSeconds ?? opts.rateLimiter?.config.maxFloodWaitSeconds ?? 300
+
+        if (opts.middlewareHandledFloodWait === true) {
+          if (waitSeconds > maxFloodWaitSeconds) {
+            throw new Error(
+              `Telegram FLOOD_WAIT of ${floodSeconds}s (total wait ${waitSeconds}s with ${buffer}s buffer) exceeds maximum allowed wait of ${maxFloodWaitSeconds}s.`,
+              { cause: err },
+            )
+          }
+          throw err
+        }
+
+        if (attempt < maxRetries) {
+          if (waitSeconds > maxFloodWaitSeconds) {
+            throw new Error(
+              `Telegram FLOOD_WAIT of ${floodSeconds}s (total wait ${waitSeconds}s with ${buffer}s buffer) exceeds maximum allowed wait of ${maxFloodWaitSeconds}s.`,
+              { cause: err },
+            )
+          }
+
+          if (opts.rateLimiter && !isSlowmodeWaitError(err)) {
+            opts.rateLimiter.recordFloodWait(opts.bucket ?? 'metadata', floodSeconds, {
+              isTakeout: opts.isTakeout,
+            })
+          }
+
+          attempt++
+          opts.onFloodWait?.(waitSeconds, attempt, 'Telegram rate limit (FLOOD_WAIT)')
+          await sleepWithAbort(waitSeconds * 1000, opts.abortSignal)
+          continue
+        }
+
+        throw err
       }
 
       if (isTransientError(err) && attempt < maxRetries) {

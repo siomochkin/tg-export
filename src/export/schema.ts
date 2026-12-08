@@ -47,6 +47,42 @@ export function isUserChatKind(kind: ChatKind): boolean {
 
 export type ChannelCommentsMode = 'none' | 'inline' | 'separate' | 'both'
 
+export type RateLimitPreset = 'safe' | 'balanced' | 'fast' | 'unlimited'
+
+export type RateLimitBucketName =
+  | 'history'
+  | 'comments'
+  | 'members'
+  | 'media'
+  | 'resolve'
+  | 'metadata'
+
+export const ALL_RATE_LIMIT_BUCKETS: readonly RateLimitBucketName[] = [
+  'history',
+  'comments',
+  'members',
+  'media',
+  'resolve',
+  'metadata',
+] as const
+
+export interface RateLimitBucketSpec {
+  maxRequests: number
+  windowMs: number
+  minIntervalMs?: number
+  burst?: number
+}
+
+export interface RateLimitConfig {
+  preset: RateLimitPreset
+  adaptive: boolean
+  floodWaitBufferSeconds: number
+  maxFloodWaitSeconds: number
+  maxFloodRetries: number
+  minDelayMs: number | null
+  buckets: Partial<Record<RateLimitBucketName, RateLimitBucketSpec | null>>
+}
+
 export type MediaCategory =
   | 'photo'
   | 'video'
@@ -458,6 +494,8 @@ export interface ExportStats {
   avatarsDownloaded: number
   bytesDownloaded: number
   durationMs: number
+  floodWaitsCount?: number
+  floodWaitTotalSeconds?: number
 }
 
 export interface ExportManifest {
@@ -485,6 +523,7 @@ export interface ExportManifest {
     useTakeout: boolean
     organizeByType?: boolean
     channelComments?: ChannelCommentsMode
+    rateLimitPreset?: RateLimitPreset
   }
   stats: ExportStats
   failedMediaCount: number
@@ -507,6 +546,7 @@ export interface ExportOptions {
   profile: string
   organizeByType?: boolean
   channelComments?: ChannelCommentsMode
+  rateLimits?: RateLimitConfig
 }
 
 export type ExportProgressEvent =
@@ -555,6 +595,15 @@ export type ExportProgressEvent =
       chatId?: number
       seconds: number
       reason: string
+      bucket?: RateLimitBucketName
+      method?: string
+      adaptedRateSummary?: string
+      isTakeout?: boolean
+    }
+  | {
+      type: 'rate_limit_info'
+      summary: string
+      isTakeout: boolean
     }
   | {
       type: 'warning'

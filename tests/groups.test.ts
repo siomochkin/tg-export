@@ -571,7 +571,7 @@ describe('discoverGroups', () => {
 
     await expect(
       discoverGroups(mockClient, { abortSignal: controller.signal }),
-    ).rejects.toThrow('Aborted')
+    ).rejects.toMatchObject({ name: 'AbortError' })
   })
 })
 

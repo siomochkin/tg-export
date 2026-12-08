@@ -10,6 +10,7 @@ export interface ProfilePaths {
   profileDir: string
   credentialsFile: string
   sessionFile: string
+  rateLimitsFile: string
 }
 
 export function normalizeProfileName(raw?: string): string {
@@ -49,6 +50,7 @@ export function getProfilePaths(profileName?: string): ProfilePaths {
     profileDir,
     credentialsFile: path.join(profileDir, 'credentials.json'),
     sessionFile: path.join(profileDir, 'session.db'),
+    rateLimitsFile: path.join(profileDir, 'rate-limits.json'),
   }
 }
 

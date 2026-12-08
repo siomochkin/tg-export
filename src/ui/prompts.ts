@@ -598,5 +598,6 @@ export async function promptExportOptions(
     profile: defaults.profile ?? DEFAULT_PROFILE,
     organizeByType,
     channelComments,
+    ...(defaults.rateLimits !== undefined ? { rateLimits: defaults.rateLimits } : {}),
   }
 }

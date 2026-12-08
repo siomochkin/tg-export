@@ -4,6 +4,7 @@ import {
   type RpcCallOptions,
   type tl,
 } from '@mtcute/node'
+import { getClientRateLimiter, registerClientRateLimiter } from './client.js'
 import { getTakeoutInitDelaySeconds } from './errors.js'
 
 const DEFAULT_TAKEOUT_MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024 // 4 GiB
@@ -122,6 +123,10 @@ export async function openTakeoutSession(
     const takeout = await client.initTakeoutSession(initParams)
     const rawProxy = takeout.createProxy()
     const wrappedClient = createRoutedTakeoutClient(client, rawProxy, includeFiles)
+    const rateLimiter = getClientRateLimiter(client)
+    if (rateLimiter) {
+      registerClientRateLimiter(wrappedClient, rateLimiter)
+    }
 
     let finished = false
     return {

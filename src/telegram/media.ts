@@ -4,6 +4,7 @@ import type {
   FileDownloadLocation,
   FileDownloadParameters,
   Message,
+  TelegramClient,
 } from '@mtcute/node'
 import type {
   ExportState,
@@ -16,7 +17,9 @@ import {
   sanitizePathSegment,
   upsertFailedMedia,
 } from '../export/state.js'
+import { getClientRateLimiter } from './client.js'
 import { isFileReferenceExpiredError, withFloodWaitRetry } from './errors.js'
+import type { TelegramRateLimiter } from './rate-limit.js'
 
 export const MEDIA_SUBDIRS: Record<MediaCategory, string> = {
   photo: 'media/photos',
@@ -520,6 +523,7 @@ export class MediaDownloadManager {
   private readonly abortSignal?: AbortSignal
   private readonly onFloodWait?: (seconds: number, attempt: number, reason: string) => void
   private readonly onProgress?: (snapshot: MediaProgressSnapshot) => void
+  private readonly rateLimiter?: TelegramRateLimiter
 
   private readonly inFlightMedia = new Map<string, Promise<MediaDownloadResult>>()
   private readonly inFlightAvatars = new Map<string, Promise<AvatarDownloadResult>>()
@@ -542,6 +546,7 @@ export class MediaDownloadManager {
     this.abortSignal = opts.abortSignal
     this.onFloodWait = opts.onFloodWait
     this.onProgress = opts.onProgress
+    this.rateLimiter = getClientRateLimiter(opts.client as unknown as TelegramClient)
   }
 
   private emitProgress(): void {
@@ -564,6 +569,9 @@ export class MediaDownloadManager {
       {
         abortSignal: this.abortSignal,
         onFloodWait: this.onFloodWait,
+        rateLimiter: this.rateLimiter,
+        middlewareHandledFloodWait: Boolean(this.rateLimiter),
+        bucket: 'metadata',
       },
     )
     const freshMsg = messages[0] ?? null
@@ -643,6 +651,9 @@ export class MediaDownloadManager {
             {
               abortSignal: this.abortSignal,
               onFloodWait: this.onFloodWait,
+              rateLimiter: this.rateLimiter,
+              middlewareHandledFloodWait: Boolean(this.rateLimiter),
+              bucket: 'media',
             },
           )
           break
@@ -908,6 +919,9 @@ export class MediaDownloadManager {
         {
           abortSignal: this.abortSignal,
           onFloodWait: this.onFloodWait,
+          rateLimiter: this.rateLimiter,
+          middlewareHandledFloodWait: Boolean(this.rateLimiter),
+          bucket: 'media',
         },
       )
 
@@ -1002,6 +1016,9 @@ export class MediaDownloadManager {
           {
             abortSignal: this.abortSignal,
             onFloodWait: this.onFloodWait,
+            rateLimiter: this.rateLimiter,
+            middlewareHandledFloodWait: Boolean(this.rateLimiter),
+            bucket: 'metadata',
           },
         )
         freshMsg = fetched[0] ?? null
